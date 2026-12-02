@@ -45,6 +45,10 @@ export interface Account {
   id: string;
   name: string;
   entries: Record<string, Position>;
+  /** 账户里还没买成股票的现金（元）；老文档没有这个字段就是 0 */
+  cash?: number;
+  /** 最后改动时间，同步合并时用来判断哪一边更新 */
+  updatedAt?: string;
 }
 
 /** Weighted average of every account's holding in one stock. */

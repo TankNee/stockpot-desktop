@@ -654,6 +654,7 @@ async fn set_position(
                 account.entries.remove(&stock_id);
             }
         }
+        account.touch();
     }
     state.persist();
     let payload = state.payload();
@@ -673,7 +674,9 @@ async fn create_account(app: AppHandle, name: String) -> Result<serde_json::Valu
         if data.accounts.iter().any(|a| a.name == name) {
             return Err("duplicate-name".into());
         }
-        data.accounts.push(Account::new(name));
+        let mut account = Account::new(name);
+        account.touch();
+        data.accounts.push(account);
     }
     state.persist();
     let payload = state.payload();
@@ -697,6 +700,29 @@ async fn rename_account(app: AppHandle, id: String, name: String) -> Result<serd
             return Err("unknown-account".into());
         };
         account.name = name;
+        account.touch();
+    }
+    state.persist();
+    let payload = state.payload();
+    broadcast(&app, &state);
+    Ok(payload)
+}
+
+/// 账户里还没买成股票的现金。跟持仓一样自己维护，算总值时加在市值上。
+#[tauri::command]
+async fn set_account_cash(
+    app: AppHandle,
+    id: String,
+    cash: f64,
+) -> Result<serde_json::Value, String> {
+    let state = app.state::<AppState>();
+    {
+        let mut data = state.data.lock().unwrap();
+        let Some(account) = data.accounts.iter_mut().find(|a| a.id == id) else {
+            return Err("unknown-account".into());
+        };
+        account.cash = if cash.is_finite() { cash.max(0.0) } else { 0.0 };
+        account.touch();
     }
     state.persist();
     let payload = state.payload();
@@ -1039,6 +1065,7 @@ async fn ledger_assets(app: AppHandle) -> Result<serde_json::Value, String> {
     // Per-account split, so the ledger's accounts page can show the stock
     // accounts the user already configured instead of asking for them again.
     let mut accounts = Vec::new();
+    let mut total_cash = 0.0f64;
     for account in data.accounts.iter() {
         let mut value = 0.0f64;
         let mut basis = 0.0f64;
@@ -1059,11 +1086,15 @@ async fn ledger_assets(app: AppHandle) -> Result<serde_json::Value, String> {
                 .convert(position.shares * position.cost_price, stock.market, &currency);
             holdings += 1;
         }
+        // 现金不参与盈亏（它本来就没涨跌），但算总值时要加进来
+        total_cash += account.cash;
         accounts.push(serde_json::json!({
             "id": account.id,
             "name": account.name,
             "holdings": holdings,
             "value": (value * 100.0).round() as i64,
+            "cash": (account.cash * 100.0).round() as i64,
+            "total": ((value + account.cash) * 100.0).round() as i64,
             "cost": (basis * 100.0).round() as i64,
             "pnl": ((value - basis) * 100.0).round() as i64,
         }));
@@ -1074,6 +1105,8 @@ async fn ledger_assets(app: AppHandle) -> Result<serde_json::Value, String> {
         "lines": lines,
         "accounts": accounts,
         "marketValue": (market_value * 100.0).round() as i64,
+        "cash": (total_cash * 100.0).round() as i64,
+        "total": ((market_value + total_cash) * 100.0).round() as i64,
         "cost": (cost * 100.0).round() as i64,
         "pnl": ((market_value - cost) * 100.0).round() as i64,
     }))
@@ -1970,6 +2003,7 @@ pub fn run() {
             set_position,
             create_account,
             rename_account,
+            set_account_cash,
             delete_account,
             update_alert,
             update_settings,

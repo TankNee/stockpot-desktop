@@ -69,6 +69,8 @@ interface Ctx {
   ) => Promise<void>;
   createAccount: (name: string) => Promise<void>;
   renameAccount: (id: string, name: string) => Promise<void>;
+  /** 账户里还没买成股票的现金（元） */
+  setAccountCash: (id: string, cash: number) => Promise<void>;
   deleteAccount: (id: string) => Promise<void>;
   updateAlert: (id: string, target: number | null, enabled: boolean) => Promise<void>;
   updateSettings: (patch: Partial<Settings>) => Promise<void>;
@@ -326,6 +328,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [applyPayload],
   );
 
+  const setAccountCash = React.useCallback(
+    async (id: string, cash: number) => {
+      const next = await api.setAccountCash(id, cash);
+      applyPayload(next);
+    },
+    [applyPayload],
+  );
+
   const deleteAccount = React.useCallback(
     async (id: string) => {
       const next = await api.deleteAccount(id);
@@ -481,6 +491,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     selPosition: setPosition,
     createAccount,
     renameAccount,
+    setAccountCash,
     deleteAccount,
     updateAlert,
     updateSettings,

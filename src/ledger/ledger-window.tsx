@@ -1302,7 +1302,11 @@ function WalletsTab({ onEditWallet }: { onEditWallet: (wallet: WalletAccount) =>
   // Stock accounts come from the settings window; they are part of the balance
   // sheet but are edited there, so this page only reads them.
   const stockAccounts = assets?.accounts ?? [];
-  const stockTotal = stockAccounts.reduce((sum, account) => sum + account.value, 0);
+  // 券商账户里的现金也算资产：总值 = 持仓市值 + 现金
+  const stockTotal = stockAccounts.reduce(
+    (sum, account) => sum + (account.total ?? account.value + (account.cash ?? 0)),
+    0,
+  );
   const netWithStocks = totals.net + stockTotal;
 
   return (
@@ -1343,6 +1347,7 @@ function WalletsTab({ onEditWallet }: { onEditWallet: (wallet: WalletAccount) =>
               <span className="min-w-0 flex-1 truncate text-[12.5px]">{account.name}</span>
               <span className="num w-[120px] shrink-0 text-[11.5px] text-faint">
                 {t("ledger.wallets.holdings", { n: account.holdings })}
+                {account.cash ? ` · ${formatCents(account.cash, lang)}` : ""}
               </span>
               <span
                 className={cn(

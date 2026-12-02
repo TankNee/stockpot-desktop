@@ -311,6 +311,7 @@ function PortfolioTab() {
     selPosition,
     createAccount,
     renameAccount,
+    setAccountCash,
     deleteAccount,
     mergedPosition,
     updateAlert,
@@ -439,6 +440,7 @@ function PortfolioTab() {
             account={active}
             canDelete={accounts.length > 1}
             onRename={(name) => void renameAccount(active.id, name)}
+            onSetCash={(cash) => void setAccountCash(active.id, cash)}
             onDelete={() => {
               void deleteAccount(active.id);
               setActiveId(null);
@@ -493,17 +495,22 @@ function AccountTools({
   account,
   canDelete,
   onRename,
+  onSetCash,
   onDelete,
 }: {
   account: Account;
   canDelete: boolean;
   onRename: (name: string) => void;
+  onSetCash: (cash: number) => void;
   onDelete: () => void;
 }) {
-  const { t } = useStore();
+  const { t, lang, settings } = useStore();
   const [editing, setEditing] = React.useState(false);
   const [draft, setDraft] = React.useState(account.name);
+  const [cashEditing, setCashEditing] = React.useState(false);
+  const [cashDraft, setCashDraft] = React.useState("");
   const [confirming, setConfirming] = React.useState(false);
+  const cash = account.cash ?? 0;
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -544,6 +551,45 @@ function AccountTools({
         >
           <Pencil size={9} strokeWidth={2.2} />
           {t("account.rename")}
+        </Button>
+      )}
+      {cashEditing ? (
+        <form
+          className="flex items-center gap-1"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const next = Number(cashDraft.trim());
+            if (Number.isFinite(next) && next >= 0) onSetCash(next);
+            setCashEditing(false);
+          }}
+        >
+          <input
+            autoFocus
+            inputMode="decimal"
+            value={cashDraft}
+            onChange={(e) => setCashDraft(e.target.value.replace(/[^0-9.]/g, ""))}
+            onBlur={() => setCashEditing(false)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setCashEditing(false);
+            }}
+            aria-label={t("account.cash")}
+            className="h-6 w-[90px] rounded-[4px] border border-accent bg-panel px-1.5 text-[12px] focus:outline-none"
+          />
+          <Button type="submit" variant="secondary" size="sm" className="h-6 px-1.5 text-[11.5px]">
+            {t("action.save")}
+          </Button>
+        </form>
+      ) : (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="gap-1 px-1 text-[11.5px] text-faint hover:text-foreground"
+          onClick={() => {
+            setCashDraft(cash ? String(cash) : "");
+            setCashEditing(true);
+          }}
+        >
+          {t("account.cash")} {formatMoney(cash, settings?.currency ?? "CNY", lang)}
         </Button>
       )}
       {canDelete ? (

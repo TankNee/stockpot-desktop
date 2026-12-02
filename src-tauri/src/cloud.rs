@@ -91,8 +91,12 @@ fn to_wire_accounts(accounts: &Value) -> Value {
             json!({
                 "id": account.get("id").cloned().unwrap_or(json!("")),
                 "name": account.get("name").cloned().unwrap_or(json!("")),
-                "note": "",
-                "updatedAt": "",
+                "note": account.get("note").cloned().unwrap_or(json!("")),
+                // 手机端靠 updatedAt 判断同一个账户哪边更新，这里必须原样带走，
+                // 否则手机上删掉的持仓会被桌面端一份「没时间」的旧账户顶回来
+                "updatedAt": account.get("updatedAt").cloned().unwrap_or(json!("")),
+                // 现金在手机端是「分」，桌面端是「元」
+                "cash": (account.get("cash").and_then(|v| v.as_f64()).unwrap_or(0.0) * 100.0).round() as i64,
                 "entries": entries,
             })
         })
@@ -127,7 +131,19 @@ fn from_wire_accounts(value: &Value) -> Vec<Account> {
                     );
                 }
             }
-            Some(Account { id, name, entries })
+            let cash = account.get("cash").and_then(|v| v.as_f64()).unwrap_or(0.0) / 100.0;
+            let updated_at = account
+                .get("updatedAt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(Account {
+                id,
+                name,
+                entries,
+                cash,
+                updated_at,
+            })
         })
         .collect()
 }

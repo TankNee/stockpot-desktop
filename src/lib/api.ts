@@ -584,6 +584,16 @@ export const api = {
     return invoke<AppPayload>("rename_account", { id, name });
   },
 
+  async setAccountCash(id: string, cash: number): Promise<AppPayload> {
+    if (!isTauri) {
+      const account = demoLive.data.accounts.find((a) => a.id === id);
+      if (account) account.cash = cash;
+      saveDemo(demoLive);
+      return demoLive;
+    }
+    return invoke<AppPayload>("set_account_cash", { id, cash });
+  },
+
   async deleteAccount(id: string): Promise<AppPayload> {
     if (!isTauri) {
       if (demoLive.data.accounts.length > 1) {

@@ -202,6 +202,10 @@ export interface AssetAccount {
   name: string;
   holdings: number;
   value: number;
+  /** 账户里还没买股票的现金（分） */
+  cash?: number;
+  /** 市值 + 现金（分） */
+  total?: number;
   cost: number;
   pnl: number;
 }
@@ -211,6 +215,10 @@ export interface Assets {
   lines: AssetLine[];
   accounts: AssetAccount[];
   marketValue: number;
+  /** 所有账户的现金合计（分） */
+  cash?: number;
+  /** 市值 + 现金（分） */
+  total?: number;
   cost: number;
   pnl: number;
 }

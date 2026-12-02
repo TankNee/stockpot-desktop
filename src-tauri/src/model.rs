@@ -149,6 +149,14 @@ pub struct Account {
     pub name: String,
     #[serde(default)]
     pub entries: HashMap<String, Position>,
+    /// 账户里还没买成股票的现金，单位是元（显示币种）。
+    /// 手机端用「分」存、同步时转过来，老文档没有这个字段就是 0。
+    #[serde(default)]
+    pub cash: f64,
+    /// 最后一次改动的时间，跟着手机端一起参与同步合并：
+    /// 两端都改过同一个账户时，谁的 updatedAt 新就用谁的整份持仓。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_at: String,
 }
 
 impl Account {
@@ -157,7 +165,14 @@ impl Account {
             id: uuid::Uuid::new_v4().to_string(),
             name: name.into(),
             entries: HashMap::new(),
+            cash: 0.0,
+            updated_at: String::new(),
         }
+    }
+
+    /// 记一笔改动时间。手机端的合并靠它判断哪一边更新，不能省。
+    pub fn touch(&mut self) {
+        self.updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
     }
 }
 
