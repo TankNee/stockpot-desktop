@@ -568,7 +568,13 @@ function AccountTools({
             inputMode="decimal"
             value={cashDraft}
             onChange={(e) => setCashDraft(e.target.value.replace(/[^0-9.]/g, ""))}
-            onBlur={() => setCashEditing(false)}
+            // 点「保存」时输入框先失焦，表单会被卸掉、按钮的 click 就没了。
+            // 所以失焦即提交，跟回车走同一条路
+            onBlur={() => {
+              const next = Number(cashDraft.trim());
+              if (cashDraft.trim() && Number.isFinite(next) && next >= 0) onSetCash(next);
+              setCashEditing(false);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Escape") setCashEditing(false);
             }}
