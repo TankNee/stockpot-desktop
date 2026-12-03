@@ -114,7 +114,7 @@ const demoData: AppPayload = {
   },
   sessions: { a: "open", hk: "open", us: "post", kr: "open", fund: "nav" },
   trayLabel: "贵州茅台 1437.51 -0.52%",
-  dataFile: "~/Library/Application Support/com.stockpot.app/stockpot.json",
+  dataFile: "~/Library/Application Support/com.stockpot.app/stockpot.db",
 };
 
 const DEMO_KEY = "stockpot.demo.v1";

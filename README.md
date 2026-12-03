@@ -65,8 +65,10 @@ three languages, and a proper landscape settings window for managing holdings.
 - **Themes and languages** — light/dark/system, and 中文 / English / 日本語.
 - **Colour convention** — red-up/green-down (China/HK) or green-up/red-down
   (US/EU), switchable independently of the theme.
-- **Safe persistence** — one readable `stockpot.json` plus ten rolling backups,
-  written atomically; a corrupt file falls back to the newest good backup.
+- **Safe persistence** — stocks and accounts live in a single `stockpot.db`
+  (SQLite, WAL) with the last five document snapshots kept for rollback; a
+  corrupt document falls back to the newest good snapshot. An older
+  `stockpot.json` is migrated on first run and kept as `stockpot.json.migrated`.
 - **Launch at login** — a login item toggle, off by default.
 
 ## Menu bar only
@@ -445,7 +447,9 @@ title row in settings).
 
 ## Data model
 
-`stockpot.json` keeps stocks (identity + alert) separate from accounts (lots):
+`stockpot.db` keeps stocks (identity + alert) separate from accounts (lots). The
+document below is what `cli data.show` returns; the GUI and the CLI read and
+write it through the same store, so both always see the same numbers:
 
 ```jsonc
 {

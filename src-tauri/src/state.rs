@@ -453,7 +453,7 @@ impl serde::Serialize for PriceAlertHit {
     }
 }
 
-fn build_quote(raw: &providers::RawQuote, market_kind: Market) -> Quote {
+pub(crate) fn build_quote(raw: &providers::RawQuote, market_kind: Market) -> Quote {
     let change = raw.price - raw.prev_close;
     let pct = if raw.prev_close > 0.0 {
         change / raw.prev_close * 100.0
@@ -472,6 +472,30 @@ fn build_quote(raw: &providers::RawQuote, market_kind: Market) -> Quote {
         extended_price: raw.extended_price,
         extended_change_percent: None,
         extended_label: None,
+    }
+}
+
+/// 用一批原始报价拼一份临时快照。
+///
+/// CLI 没有常驻状态，要临时估一次资产就靠它——换算规则（涨跌幅、扩展时段、
+/// 币种）跟 GUI 的 `refresh` 是同一个 `build_quote`，不会两边算出不同的价。
+pub(crate) fn snapshot_from(
+    targets: &[Stock],
+    raw: &[providers::RawQuote],
+    rates: Rates,
+) -> Snapshot {
+    let mut quotes: HashMap<String, Quote> = HashMap::new();
+    for row in raw {
+        let Some(stock) = targets.iter().find(|s| s.id == row.id) else {
+            continue;
+        };
+        quotes.insert(row.id.clone(), build_quote(row, stock.market));
+    }
+    Snapshot {
+        quotes,
+        rates,
+        updated_at: Utc::now().timestamp(),
+        error: None,
     }
 }
 

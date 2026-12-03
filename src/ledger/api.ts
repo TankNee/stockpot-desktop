@@ -225,14 +225,15 @@ function demoAssets(): Assets {
   const lines = [
     { id: "sh600519", name: "贵州茅台", market: "a", shares: 100, price: 1437.51, value: 14375100, cost: 16000000 },
     { id: "hk00700", name: "腾讯控股", market: "hk", shares: 200, price: 418, value: 8360000, cost: 8000000 },
-  ].map((line) => ({ ...line, pnl: line.value - line.cost }));
+  ].map((line) => ({ ...line, priced: true, pnl: line.value - line.cost }));
   return {
     currency: "CNY",
     lines,
     accounts: [
-      { id: "acc-main", name: "主账户", holdings: 2, value: 22735100, cost: 24000000, pnl: -1264900 },
+      { id: "acc-main", name: "主账户", holdings: 2, unpriced: 0, value: 22735100, cost: 24000000, pnl: -1264900 },
     ],
     marketValue: lines.reduce((sum, l) => sum + l.value, 0),
+    unpriced: 0,
     cost: lines.reduce((sum, l) => sum + l.cost, 0),
     pnl: lines.reduce((sum, l) => sum + l.pnl, 0),
   };

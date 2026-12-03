@@ -201,12 +201,16 @@ impl Merged {
 
 /// Weighted-average merge of every account's position in `stock_id`.
 /// Returns `None` when no account holds it.
+///
+/// 成本价 0 是合法仓位（打新中签、送股、单位配的份额），以前跟「没填」一起
+/// 被 `continue` 掉，结果 CLI 的 `accounts.position` 能写进去、账号页却看不见。
+/// 现在只把负成本的坏数据挡在外面。
 pub fn merge_positions(accounts: &[Account], stock_id: &str) -> Option<Merged> {
     let mut shares = 0.0;
     let mut basis = 0.0;
     for account in accounts {
         if let Some(entry) = account.entries.get(stock_id) {
-            if entry.shares <= 0.0 || entry.cost_price <= 0.0 {
+            if entry.shares <= 0.0 || entry.cost_price < 0.0 {
                 continue;
             }
             shares += entry.shares;

@@ -11,7 +11,10 @@ Use the installed app binary; neither macOS nor Windows puts it on `PATH`.
 
 `cli doctor` prints the exact `dataDir`, `ledgerFile` and `dataFile` this machine
 resolves to, which is the reliable way to confirm you are pointed at the same
-folder as the app. `--data-dir DIR` overrides it for tests.
+folder as the app. `dataFile` is `stockpot.db` — stocks and accounts live in that
+SQLite file, not in a JSON document. An old `stockpot.json` may still sit in the
+folder as `stockpot.json.migrated`; it is a read-only archive, not the live data.
+`--data-dir DIR` overrides the folder for tests.
 
 ```sh
 # macOS (zsh/bash)
@@ -174,7 +177,7 @@ Resetting categories restores the built-in tree without deleting entries:
 "$BIN" cli ledger.import /path/bill.xlsx --source wechat     # wechat | alipay | icost
 
 "$BIN" cli ledger.export --output /absolute/path/to/ledger.json
-"$BIN" cli data.export --output /absolute/path/to/stockpot.json
+"$BIN" cli data.export --output /absolute/path/to/stockpot-export.json
 ```
 
 `ledger.preview` is the safe first step for any file you have not seen before: it
@@ -266,14 +269,32 @@ Read-only, straight from the same feeds the app uses.
 to price a candidate before `stocks.add`.
 
 `assets.show` is the 总览 page's net-worth panel: every holding valued at its
-live quote, converted into the ledger's display currency, plus the manual
-balances. Money fields are integer cents.
+live quote, converted into the ledger's display currency, plus each account's
+cash. Money fields are integer cents. It runs the same valuation code as the
+app's own panel, so the numbers match what the user sees on screen.
 
 ```sh
 "$BIN" cli assets.show
-# {"currency":"CNY","stocks":[...],"stockValue":14857500,"stockCost":14000000,
-#  "stockPnl":857500,"walletBalance":500000,"totalAssets":15357500}
+# {"currency":"CNY",
+#  "lines":[{"id":"sh600519","name":"贵州茅台","market":"a","shares":100,
+#            "price":1437.51,"priced":true,"value":14375100,"cost":14000000,
+#            "pnl":375100}],
+#  "accounts":[{"id":"acc-main","name":"主账户","holdings":1,"unpriced":0,
+#               "value":14375100,"cash":500000,"total":14875100,
+#               "cost":14000000,"pnl":375100}],
+#  "marketValue":14375100,"cash":500000,"total":14875100,
+#  "cost":14000000,"pnl":375100,"unpriced":0,"pricedAt":1764652800}
 ```
+
+Two fields matter when a quote is unavailable:
+
+- `priced: false` on a line means no live quote was fetched. That row's `price`
+  falls back to the cost price, so its `pnl` is 0 and the value is not a market
+  value. Never report it as one.
+- `unpriced` counts those rows (`pricedAt: 0` means the snapshot never refreshed
+  at all). If it is non-zero, say so instead of presenting the total as exact.
+- `walletBalance` is the ledger's manual wallets and `totalAssets` is
+  `total + walletBalance`, kept for scripts written against the older shape.
 
 When in doubt, run `doctor`, then read the relevant collection before changing
 anything. Do not infer current month from the machine clock without stating the

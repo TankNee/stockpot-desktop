@@ -1695,7 +1695,7 @@ function OverviewTab({
   onOpenEntry: (entry: LedgerEntry) => void;
   onOpenCell: (filter: { category?: string; day?: string; month?: string }) => void;
 }) {
-  const { t, summary, ledger, lang, month, assets } = useLedger();
+  const { t, summary, ledger, lang, month, assets, assetsError } = useLedger();
 
   const [range, setRange] = React.useState<"month" | "year">("month");
   const year = month.slice(0, 4);
@@ -1792,6 +1792,8 @@ function OverviewTab({
     return sum;
   }, 0);
   const holdingsValue = assets?.marketValue ?? 0;
+  // 没取到行情的只数：后端算好的，前端只负责说出来
+  const unpriced = assets?.unpriced ?? 0;
   const manualWallets = (ledger?.wallets ?? []).reduce((sum, w) => sum + w.balance, 0);
   // Balance sheet: what is in the accounts (stock accounts included) rather
   // than cash flow. The ledger's running net is shown but not added — salary
@@ -1912,7 +1914,15 @@ function OverviewTab({
                   </div>
                 ))}
               </div>
+              {unpriced > 0 ? (
+                // 有仓位没取到行情：不藏、不静默打折，直接说明这行是按成本价估的
+                <p className="mt-0.5 text-[11px] text-faint">
+                  {t("ledger.assets.unpriced", { count: unpriced })}
+                </p>
+              ) : null}
             </>
+          ) : assetsError ? (
+            <p className="text-[12px] text-faint">{t("ledger.assets.failed")}</p>
           ) : (
             <p className="text-[12px] text-faint">{t("ledger.assets.empty")}</p>
           )}

@@ -268,6 +268,8 @@ export function latestMonth(entries: LedgerEntry[]): string {
 interface LedgerContext {
   ledger: Ledger | null;
   assets: Assets | null;
+  /** 资产面板自己的一次失败（比如后端拿不到行情），不牵连整本账 */
+  assetsError: string | null;
   dataDir: string;
   loading: boolean;
   error: string | null;
@@ -353,6 +355,7 @@ function readPendingLang(): Lang {
 export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const [ledger, setLedger] = React.useState<Ledger | null>(null);
   const [assets, setAssets] = React.useState<Assets | null>(null);
+  const [assetsError, setAssetsError] = React.useState<string | null>(null);
   const [dataDir, setDataDir] = React.useState("");
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
@@ -366,16 +369,22 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     [lang],
   );
 
+  const loadAssets = React.useCallback(async () => {
+    try {
+      setAssets(await ledgerApi.assets());
+      setAssetsError(null);
+    } catch (err) {
+      // 资产面板出错不能把整本账拖下去，但也不能装作没事：以前这里是
+      // `catch(() => null)`，面板就静默地一直空着，看着像股票信息丢了。
+      setAssetsError(String(err));
+    }
+  }, []);
+
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [state, holdings] = await Promise.all([
-        ledgerApi.state(),
-        // A failure here must not take the ledger down; the panel just hides.
-        ledgerApi.assets().catch(() => null),
-      ]);
+      const [state] = await Promise.all([ledgerApi.state(), loadAssets()]);
       setLedger(state.ledger);
-      setAssets(holdings);
       if (state.theme) setTheme(state.theme);
       if (state.language) setLang(state.language as Lang);
       if (state.colorScheme) setColorScheme(state.colorScheme);
@@ -387,11 +396,26 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadAssets]);
 
   React.useEffect(() => {
     void load();
   }, [load]);
+
+  // 行情是异步刷的：窗口先开、报价后到。只在 boot 拉一次的话，第一次拿到的
+  // 就是空快照，资产面板会一直空到用户重开窗口——「账号页读不到股票信息」
+  // 多半就是这么来的。
+  React.useEffect(() => {
+    if (!isTauri) return;
+    let unlisten: (() => void) | undefined;
+    void (async () => {
+      const { listen } = await import("@tauri-apps/api/event");
+      unlisten = await listen("snapshot", () => {
+        void loadAssets();
+      });
+    })();
+    return () => unlisten?.();
+  }, [loadAssets]);
 
   // Apply the app's theme to this window. `system` follows macOS, which is what
   // the stock panel does too.
@@ -481,6 +505,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const value: LedgerContext = {
     ledger,
     assets,
+    assetsError,
     dataDir,
     loading,
     error,

@@ -1,8 +1,8 @@
 //! A scriptable interface for agents and automation.
 //!
-//! `stockpot cli ...` reads and writes the same JSON documents as the GUI, but
-//! never creates a window or starts a Tokio runtime. Every response is a single
-//! JSON object on stdout; diagnostics and help go to stderr.
+//! `stockpot cli ...` reads and writes the same store as the GUI (`store`，也就是
+//! `stockpot.db`) but never creates a window or starts a Tokio runtime. Every
+//! response is a single JSON object on stdout; diagnostics and help go to stderr.
 
 use std::path::{Path, PathBuf};
 
@@ -628,14 +628,42 @@ fn market(value: &str) -> Result<Market, String> {
     }
 }
 
+/// 只有这几个命令是纯读的。
+///
+/// 其余一律按「会改文档」处理：它们是读整份文档再写回去的，落到哪个存储上
+/// 必须和 GUI 一致，否则 CLI 改的东西 GUI 看不见，反过来也一样。
+fn is_read_only(name: &str) -> bool {
+    matches!(
+        name,
+        "data.show"
+            | "data.export"
+            | "settings.show"
+            | "stocks.list"
+            | "stocks.search"
+            | "accounts.list"
+            | "assets.show"
+    ) || name.starts_with("market.")
+}
+
 fn apply_data_command(options: &Options, command: &[String]) -> Result<Value, String> {
     let dir = options.data_dir.clone().unwrap_or_else(default_dir);
-    let data_path = options.data_file.clone().unwrap_or_else(|| dir.join("stockpot.json"));
-    let mut data = if data_path.exists() {
-        let raw = std::fs::read_to_string(&data_path).map_err(|e| e.to_string())?;
-        serde_json::from_str::<AppData>(&raw).map_err(|e| format!("invalid-data:{e}"))?
-    } else { AppData::default() };
     let name = command.first().map(String::as_str).unwrap_or("");
+    // `--data-file` 只留了个「看一眼旧导出」的口子。以前读写都挂在它上面，
+    // 数据迁到 SQLite 之后 stockpot.json 被改名成 .migrated，CLI 读不到就
+    // 当成空文档，接着一写就把整份数据覆盖掉了——这条命令现在直接拒绝，
+    // 免得再出现「CLI 写一批、GUI 全没了」。
+    if options.data_file.is_some() && !is_read_only(name) {
+        return Err("read-only-data-file: 写入请用 --data-dir，--data-file 只用于读取".into());
+    }
+    let mut data = match &options.data_file {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path).map_err(|e| format!("read-data-file:{e}"))?;
+            serde_json::from_str::<AppData>(&raw).map_err(|e| format!("invalid-data:{e}"))?
+        }
+        // 和 GUI 同一个入口：库里有文档就读库，没有才回头找老版 stockpot.json
+        // 并顺手迁移。CLI 和 GUI 从此不会各读各的。
+        None => store::read_data_file(&dir),
+    };
     match name {
         "data.show" | "data.export" => Ok(serde_json::to_value(data).map_err(|e| e.to_string())?),
         "settings.show" => Ok(json!(data.settings)),
@@ -870,52 +898,25 @@ fn apply_data_command(options: &Options, command: &[String]) -> Result<Value, St
             }
             Ok(Value::Object(map))
         }
-        // The net-worth view from the 总览 page: holdings valued at live quotes,
-        // converted into the ledger's display currency, plus the manual balances.
+        // 总览 / 账号页那套持仓估值。算法在 crate::assets::compute，跟 GUI 的
+        // ledger_assets 是同一份代码——以前这里手写了一遍，少了按账户拆分和
+        // 现金，缺行情时还会整行丢掉，于是同一份数据两个入口给出不同的数。
         "assets.show" => {
-            let ledger = ledger::load(&dir);
-            let currency = data.settings.currency.clone();
             let client = crate::providers::client();
-            let raw = block_on(crate::providers::quotes(&client, &data.stocks))?;
+            let targets = crate::assets::quote_targets(&data);
+            let raw = block_on(crate::providers::quotes(&client, &targets))?;
             let rates = block_on(crate::providers::sina_rates(&client))?.unwrap_or_default();
-            let mut lines = Vec::new();
-            let mut market_value = 0.0f64;
-            let mut cost = 0.0f64;
-            for stock in data.stocks.iter() {
-                let Some(merged) = crate::model::merge_positions(&data.accounts, &stock.id) else {
-                    continue;
-                };
-                let Some(quote) = raw.iter().find(|r| r.id == stock.id) else {
-                    continue;
-                };
-                let value = rates.convert(merged.value(quote.price), stock.market, &currency);
-                let basis = rates.convert(merged.basis(), stock.market, &currency);
-                market_value += value;
-                cost += basis;
-                lines.push(json!({
-                    "id": stock.id,
-                    "name": stock.name,
-                    "market": stock.market.key(),
-                    "shares": merged.shares,
-                    "price": quote.price,
-                    "currency": currency,
-                    "value": (value * 100.0).round() as i64,
-                    "cost": (basis * 100.0).round() as i64,
-                    "pnl": ((value - basis) * 100.0).round() as i64,
-                }));
+            let snap = crate::state::snapshot_from(&targets, &raw, rates);
+            let view = crate::assets::compute(&data, &snap);
+            // 老版本这里还给了账本钱包的余额和「股票 + 钱包」的总额，脚本在用，
+            // 所以照旧补在这份输出上，只是股票那半边换成统一估值的结果。
+            let wallets: i64 = ledger::load(&dir).wallets.iter().map(|w| w.balance).sum();
+            let mut out = serde_json::to_value(&view).map_err(|e| e.to_string())?;
+            if let Some(map) = out.as_object_mut() {
+                map.insert("walletBalance".into(), json!(wallets));
+                map.insert("totalAssets".into(), json!(view.total + wallets));
             }
-            let wallets: i64 = ledger.wallets.iter().map(|wallet| wallet.balance).sum();
-            let stock_value = (market_value * 100.0).round() as i64;
-            let stock_cost = (cost * 100.0).round() as i64;
-            Ok(json!({
-                "currency": currency,
-                "stocks": lines,
-                "stockValue": stock_value,
-                "stockCost": stock_cost,
-                "stockPnl": stock_value - stock_cost,
-                "walletBalance": wallets,
-                "totalAssets": stock_value + wallets,
-            }))
+            Ok(out)
         }
         _ => Err(format!("unknown-command:{name}")),
     }
@@ -955,6 +956,10 @@ fn doctor(options: &Options) -> Result<Value, String> {
     let ledger = ledger::load(&dir);
     let data = store::read_data_file(&dir);
     let ollama_url = format!("{}/systemone", data.settings.ai_endpoint.trim_end_matches('/'));
+    // 数据实际落在库里。老版本的 stockpot.json 迁移完会改名成 .migrated 留在
+    // 原地当存档，这里如实报出来，省得再有人照着旧路径去找文件。
+    let legacy = dir.join("stockpot.json");
+    let migrated = dir.join("stockpot.json.migrated");
     Ok(json!({
         "dataDir": dir,
         "entries": ledger.entries.len(),
@@ -964,7 +969,9 @@ fn doctor(options: &Options) -> Result<Value, String> {
         "accounts": data.accounts.len(),
         "ai": {"endpoint": ollama_url, "model": data.settings.ai_model, "configured": !data.settings.ai_endpoint.is_empty() && !data.settings.ai_model.is_empty()},
         "ledgerFile": ledger::ledger_path(&dir),
-        "dataFile": dir.join("stockpot.json"),
+        "dataFile": store::db_path(&dir),
+        "legacyDataFile": legacy.exists().then(|| legacy.clone()),
+        "migratedDataFile": migrated.exists().then(|| migrated.clone()),
     }))
 }
 
@@ -1017,7 +1024,8 @@ fn run_inner(args: &[String]) -> Result<Value, String> {
     }
     if command.first().map(String::as_str) == Some("doctor") { return doctor(&options); }
     // Ledger commands share the bookkeeping file; everything else (settings,
-    // stocks, accounts, market data) works on stockpot.json or the network.
+    // stocks, accounts, market data) reads the same store the GUI writes and
+    // may then talk to the network for quotes.
     let ledger_command = command
         .first()
         .map(String::as_str)
@@ -1153,6 +1161,80 @@ mod tests {
         let dir = temp_dir();
         let err = run_inner(&args(&dir, &["settings.set", "notASetting", "true"])).unwrap_err();
         assert!(err.contains("invalid-settings"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_same_store_the_gui_writes() {
+        // 数据迁到 SQLite 之后，CLI 还在读 stockpot.json：那个文件已经被改名
+        // 成 .migrated，于是 stocks.list 永远是空的，接着一写就把整份文档覆盖
+        // 成只剩新加的那只票。这条测试盯的就是这个。
+        let dir = temp_dir();
+        let mut data = AppData::default();
+        data.stocks.push(Stock {
+            id: "sh600000".into(),
+            code: "600000".into(),
+            name: "浦发银行".into(),
+            market: Market::A,
+            alert: None,
+            secid: None,
+            legacy_cost_price: None,
+            legacy_shares: None,
+        });
+        store::write_data_file(&dir, &data).unwrap();
+
+        let listed = run_inner(&args(&dir, &["stocks.list"])).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1, "库里的票必须读得到");
+        assert_eq!(listed[0]["name"], "浦发银行");
+
+        // 写回时不能把库里的其他内容丢掉
+        let after = run_inner(&args(&dir, &["stocks.add", r#"{"id":"hk00700","code":"00700","name":"腾讯控股","market":"hk"}"#])).unwrap();
+        assert_eq!(after.as_array().unwrap().len(), 2);
+        let reloaded = store::read_data_file(&dir);
+        assert_eq!(reloaded.stocks.len(), 2, "新加的票要落进同一个库");
+    }
+
+    #[test]
+    fn legacy_json_is_migrated_on_first_touch() {
+        // 老用户升级上来，库还是空的、stockpot.json 还在：CLI 读一次就该把它
+        // 迁进库，而不是当没看见
+        let dir = temp_dir();
+        let mut data = AppData::default();
+        data.stocks.push(Stock {
+            id: "sh600519".into(),
+            code: "600519".into(),
+            name: "贵州茅台".into(),
+            market: Market::A,
+            alert: None,
+            secid: None,
+            legacy_cost_price: None,
+            legacy_shares: None,
+        });
+        std::fs::write(
+            dir.join("stockpot.json"),
+            serde_json::to_string(&data).unwrap(),
+        )
+        .unwrap();
+
+        let listed = run_inner(&args(&dir, &["stocks.list"])).unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert!(store::db_path(&dir).exists(), "迁移后要落进库");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_file_cannot_be_used_as_a_write_target() {
+        // --data-file 只给「看一眼旧导出」用。允许它写，就等于让 CLI 把改动
+        // 写到 GUI 不读的地方，两边再次分家
+        let dir = temp_dir();
+        let legacy = dir.join("old.json");
+        std::fs::write(&legacy, "{}").unwrap();
+        let mut argv = vec!["--data-dir".to_string(), dir.to_string_lossy().to_string()];
+        argv.extend(["--data-file".to_string(), legacy.to_string_lossy().to_string()]);
+        argv.push("stocks.add".into());
+        argv.push(r#"{"id":"sh600000","code":"600000","name":"浦发银行","market":"a"}"#.into());
+        let err = run_inner(&argv).unwrap_err();
+        assert!(err.contains("read-only-data-file"), "err={err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

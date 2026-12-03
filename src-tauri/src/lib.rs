@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod assets;
 pub mod chart;
 pub mod cli;
 pub mod cloud;
@@ -1029,87 +1030,31 @@ fn with_ledger<R>(app: &AppHandle, f: impl FnOnce(&ledger::LedgerState) -> R) ->
     f(&state)
 }
 
-/// Stock holdings, priced for the ledger's asset panel. Money is in cents of the
-/// display currency so the ledger can add it to its own numbers.
+/// 资产面板要的持仓估值。
+///
+/// 估值本身在 [`crate::assets::compute`] 里，和 CLI 的 `assets.show` 是同一份
+/// 代码——以前两边各写一遍，字段和兜底规则慢慢就分叉了。
+///
+/// 这里多做一件事：窗口刚打开时行情快照可能还是空的（面板要先刷新一轮才有
+/// 报价），空快照会让每行都退回成本价，看着就像"股票信息读不到"。所以先按需
+/// 补一轮行情再算，补不到就老老实实按成本价出数，并带上 `unpriced` 让界面
+/// 去提示。
 #[tauri::command]
 async fn ledger_assets(app: AppHandle) -> Result<serde_json::Value, String> {
     let state = app.state::<AppState>();
+    let needs_quotes = {
+        let data = state.data.lock().unwrap();
+        let snap = state.snapshot.lock().unwrap();
+        !data.stocks.is_empty() && snap.quotes.is_empty()
+    };
+    // `refreshed_within` 是给面板频繁开关用的闸门；这一轮已经刷过就不再打网络
+    if needs_quotes && !state.refreshed_within(30) {
+        state.refresh(&app).await;
+    }
     let data = state.data.lock().unwrap().clone();
     let snap = state.snapshot.lock().unwrap().clone();
-    let currency = data.settings.currency.clone();
-    let mut lines = Vec::new();
-    let mut market_value = 0.0f64;
-    let mut cost = 0.0f64;
-    for stock in data.stocks.iter() {
-        let Some(merged) = merge_positions(&data.accounts, &stock.id) else {
-            continue;
-        };
-        let Some(quote) = snap.quotes.get(&stock.id) else {
-            continue;
-        };
-        let value = snap.rates.convert(merged.value(quote.price), stock.market, &currency);
-        let basis = snap.rates.convert(merged.basis(), stock.market, &currency);
-        market_value += value;
-        cost += basis;
-        lines.push(serde_json::json!({
-            "id": stock.id,
-            "name": stock.name,
-            "market": stock.market.key(),
-            "shares": merged.shares,
-            "price": quote.price,
-            "value": (value * 100.0).round() as i64,
-            "cost": (basis * 100.0).round() as i64,
-            "pnl": ((value - basis) * 100.0).round() as i64,
-        }));
-    }
-    // Per-account split, so the ledger's accounts page can show the stock
-    // accounts the user already configured instead of asking for them again.
-    let mut accounts = Vec::new();
-    let mut total_cash = 0.0f64;
-    for account in data.accounts.iter() {
-        let mut value = 0.0f64;
-        let mut basis = 0.0f64;
-        let mut holdings = 0usize;
-        for (stock_id, position) in account.entries.iter() {
-            let Some(stock) = data.stocks.iter().find(|s| &s.id == stock_id) else {
-                continue;
-            };
-            let Some(quote) = snap.quotes.get(stock_id) else { continue };
-            if position.shares <= 0.0 {
-                continue;
-            }
-            value += snap
-                .rates
-                .convert(position.shares * quote.price, stock.market, &currency);
-            basis += snap
-                .rates
-                .convert(position.shares * position.cost_price, stock.market, &currency);
-            holdings += 1;
-        }
-        // 现金不参与盈亏（它本来就没涨跌），但算总值时要加进来
-        total_cash += account.cash;
-        accounts.push(serde_json::json!({
-            "id": account.id,
-            "name": account.name,
-            "holdings": holdings,
-            "value": (value * 100.0).round() as i64,
-            "cash": (account.cash * 100.0).round() as i64,
-            "total": ((value + account.cash) * 100.0).round() as i64,
-            "cost": (basis * 100.0).round() as i64,
-            "pnl": ((value - basis) * 100.0).round() as i64,
-        }));
-    }
-
-    Ok(serde_json::json!({
-        "currency": currency,
-        "lines": lines,
-        "accounts": accounts,
-        "marketValue": (market_value * 100.0).round() as i64,
-        "cash": (total_cash * 100.0).round() as i64,
-        "total": ((market_value + total_cash) * 100.0).round() as i64,
-        "cost": (cost * 100.0).round() as i64,
-        "pnl": ((market_value - cost) * 100.0).round() as i64,
-    }))
+    let view = crate::assets::compute(&data, &snap);
+    serde_json::to_value(view).map_err(|e| e.to_string())
 }
 
 /// 窗口打开时一次性要的那几样东西。

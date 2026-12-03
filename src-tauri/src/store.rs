@@ -92,13 +92,25 @@ pub fn read_data_file_with_status(dir: &Path) -> (AppData, bool) {
 
     // 2) 老版本留下的 stockpot.json：读进来写进库，原文件改名留个档，
     //    不删——万一迁移逻辑有漏，人还能手动找回原来的东西
+    //
+    //    迁移前必须先确认这份 JSON 真的能解析：以前不管解析成不成功都照样写一份
+    //    默认文档进库、再把原文件改名，用户看到的就是「股票全没了，json 也不见了」。
+    //    解析失败就一个字都不动，让文件留在原地等人工处理。
     let legacy = dir.join("stockpot.json");
     if let Ok(raw) = fs::read_to_string(&legacy) {
-        let data = decode(&raw, dir);
-        let _ = write_data_file(dir, &data);
-        let _ = fs::rename(&legacy, dir.join("stockpot.json.migrated"));
-        log::info!("已把 stockpot.json 迁移进 SQLite");
-        return (data, true);
+        match serde_json::from_str::<AppData>(&raw) {
+            Ok(mut data) => {
+                let value: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                crate::model::migrate(&mut data, &value);
+                let _ = write_data_file(dir, &data);
+                let _ = fs::rename(&legacy, dir.join("stockpot.json.migrated"));
+                log::info!("已把 stockpot.json 迁移进 SQLite");
+                return (data, true);
+            }
+            Err(err) => {
+                log::error!("stockpot.json 解析失败（{err}），原文件保持不动，请人工确认");
+            }
+        }
     }
 
     (AppData::default(), false)
@@ -278,6 +290,20 @@ mod tests {
         // 第二次读就从库里来，不会重复迁移
         let again = read_data_file(&dir);
         assert_eq!(again.stocks.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn broken_legacy_json_is_left_alone() {
+        // 解析不了的旧文件不许被改名替换：那种情况下用户既看不到数据，
+        // 也找不到原来的文件
+        let dir = temp_dir("broken");
+        fs::write(dir.join("stockpot.json"), r#"{"stocks":[{"id":"x"}"#).unwrap();
+        let (data, upgraded) = read_data_file_with_status(&dir);
+        assert!(data.stocks.is_empty());
+        assert!(!upgraded);
+        assert!(dir.join("stockpot.json").exists(), "坏文件必须原地保留");
+        assert!(!dir.join("stockpot.json.migrated").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

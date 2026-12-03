@@ -191,6 +191,8 @@ export interface AssetLine {
   market: string;
   shares: number;
   price: number;
+  /** price 是不是实时行情。false 表示没取到报价，按成本价估值 */
+  priced?: boolean;
   value: number;
   cost: number;
   pnl: number;
@@ -201,6 +203,8 @@ export interface AssetAccount {
   id: string;
   name: string;
   holdings: number;
+  /** 其中有几只没取到行情 */
+  unpriced?: number;
   value: number;
   /** 账户里还没买股票的现金（分） */
   cash?: number;
@@ -215,6 +219,10 @@ export interface Assets {
   lines: AssetLine[];
   accounts: AssetAccount[];
   marketValue: number;
+  /** 全部持仓里没取到行情的只数 */
+  unpriced?: number;
+  /** 行情快照时间，0 表示这份数据没刷过 */
+  pricedAt?: number;
   /** 所有账户的现金合计（分） */
   cash?: number;
   /** 市值 + 现金（分） */

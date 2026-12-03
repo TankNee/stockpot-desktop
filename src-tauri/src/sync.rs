@@ -1,8 +1,8 @@
 //! Keep open windows in sync with edits made by the CLI or another process.
 //!
-//! The watcher observes the two JSON documents rather than sharing mutable
-//! state between processes. A short debounce absorbs the temporary-file rename
-//! and the backup writes that accompany one save.
+//! The watcher observes the data files rather than sharing mutable state between
+//! processes. A short debounce absorbs the temporary-file rename and the backup
+//! writes that accompany one save.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -18,8 +18,20 @@ struct DataWatcher {
     last_emit: Mutex<Instant>,
 }
 
-/// Watch ledger.json and stockpot.json. The watcher lives for the app's life;
-/// events are emitted to every webview, which then re-reads the document.
+/// 库文件本身，以及 WAL 模式下的预写日志。
+///
+/// 数据从 `stockpot.json` 搬进 SQLite 之后，这里还盯着那个 JSON，于是 CLI 改完
+/// 库、GUI 一点动静都没有——`stockpot.json` 早就被改名成 `.migrated`，事件永远
+/// 不会来。WAL 模式下新写入先落 `-wal`，主库文件的 mtime 要等 checkpoint 才动，
+/// 所以两个都得算。
+fn is_data_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "stockpot.db" || name == "stockpot.db-wal")
+}
+
+/// Watch the ledger document and the SQLite store. The watcher lives for the
+/// app's life; events are emitted to every webview, which then re-reads the data.
 pub fn start(app: &AppHandle) {
     let dir = store::data_dir(app);
     if let Err(err) = std::fs::create_dir_all(&dir) {
@@ -34,7 +46,7 @@ pub fn start(app: &AppHandle) {
             return;
         }
         let ledger_changed = event.paths.iter().any(|path| path.file_name().is_some_and(|name| name == "ledger.json"));
-        let data_changed = event.paths.iter().any(|path| path.file_name().is_some_and(|name| name == "stockpot.json"));
+        let data_changed = event.paths.iter().any(|path| is_data_file(path));
         if !ledger_changed && !data_changed { return; }
         let app = app_for_events.clone();
         let dir = dir_for_events.clone();
@@ -64,8 +76,21 @@ pub fn start(app: &AppHandle) {
             if data_changed {
                 let data = store::read_data_file(&dir);
                 let app_state = app.state::<AppState>();
+                // 和上面同一个道理：自己刚保存的那一轮，库里的内容和内存里的一模
+                // 一样，没必要再序列化一遍、再让两扇窗各重渲染一次。比内容而不是
+                // 比时间戳，跨进程写进来的才能可靠地认出来。
+                let unchanged = {
+                    let current = app_state.data.lock().unwrap();
+                    serde_json::to_value(&*current).ok() == serde_json::to_value(&data).ok()
+                };
+                if unchanged {
+                    return;
+                }
                 *app_state.data.lock().unwrap() = data;
                 let payload = app_state.payload();
+                // 行情面板听 snapshot、设置窗听 app-payload，两个都发一份，
+                // 免得同一笔改动在一边生效、另一边要等下一次轮询。
+                let _ = app.emit("snapshot", payload.clone());
                 let _ = app.emit("app-payload", payload.clone());
                 let _ = app.emit("settings-changed", payload);
             }
@@ -86,7 +111,7 @@ pub fn start(app: &AppHandle) {
 
 /// The paths observed by the watcher, kept small and testable.
 pub fn watched_paths(dir: &Path) -> Vec<PathBuf> {
-    vec![dir.join("ledger.json"), dir.join("stockpot.json")]
+    vec![dir.join("ledger.json"), store::db_path(dir)]
 }
 
 #[cfg(test)]
@@ -99,6 +124,15 @@ mod tests {
         let paths = watched_paths(dir);
         assert_eq!(paths.len(), 2);
         assert!(paths.iter().any(|p| p.ends_with("ledger.json")));
-        assert!(paths.iter().any(|p| p.ends_with("stockpot.json")));
+        assert!(paths.iter().any(|p| p.ends_with("stockpot.db")));
+    }
+
+    #[test]
+    fn recognises_the_store_and_its_wal() {
+        assert!(is_data_file(Path::new("/data/stockpot.db")));
+        assert!(is_data_file(Path::new("/data/stockpot.db-wal")));
+        // 读操作会碰 -shm，把它算进来等于自己吵自己
+        assert!(!is_data_file(Path::new("/data/stockpot.db-shm")));
+        assert!(!is_data_file(Path::new("/data/stockpot.json")));
     }
 }
