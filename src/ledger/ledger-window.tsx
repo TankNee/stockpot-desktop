@@ -144,6 +144,24 @@ function isFundRow(entry: LedgerEntry): boolean {
   return fund;
 }
 
+/** Money coming back, as opposed to any other excluded row a bill carries
+ *  (card repayments, transfers between own accounts). Mirrors
+ *  `looks_like_refund` in the Rust parser. */
+export function looksLikeRefund(entry: LedgerEntry): boolean {
+  const text = `${entry.category} ${entry.counterparty} ${entry.note}`;
+  return ["退款", "退货", "退还", "refund"].some((needle) => text.includes(needle));
+}
+
+/** Turn the Rust error codes into something a person can act on. */
+export function refundErrorText(err: unknown, t: (key: string) => string): string {
+  const code = String(err);
+  if (code.includes("refund-already-used")) return t("ledger.refund.errUsed");
+  if (code.includes("refund-too-large")) return t("ledger.refund.errTooLarge");
+  if (code.includes("missing-refund")) return t("ledger.refund.errMissing");
+  if (code.includes("not-a-refund")) return t("ledger.refund.errNotRefund");
+  return code;
+}
+
 /** Filters of the entries page, kept outside the component.
  *
  *  Opening a row's detail page unmounts the table, so local state would be lost
@@ -605,6 +623,8 @@ function CleanupTab() {
     restoreIgnored,
     autoTidy,
     setArchived,
+    linkRefund,
+    unlinkRefund,
   } = useLedger();
   const [report, setReport] = React.useState<CleanupReport | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -847,6 +867,99 @@ function CleanupTab() {
           </>
         )}
       </Section>
+
+      {report?.refunds &&
+      (report.refunds.shared.length > 0 || report.refunds.pending.length > 0) ? (
+        <Section title={t("ledger.cleanup.refunds")} hint={t("ledger.cleanup.refundsHint")}>
+          {report.refunds.shared.map((group) => (
+            <div
+              key={`shared-${group.refundedAt}-${group.amount}`}
+              className="flex flex-col overflow-hidden rounded-[7px] border border-hairline/70"
+            >
+              <div className="flex flex-wrap items-center gap-2 bg-surface/50 px-2.5 py-[5px] text-[11.5px]">
+                <span className="num text-faint">{group.refundedAt}</span>
+                <span className="num">{formatCents(group.amount, lang)}</span>
+                <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                  {t("ledger.cleanup.sharedRefund", {
+                    date: group.refundedAt,
+                    amount: formatCents(group.amount, lang),
+                    n: group.entries.length,
+                  })}
+                </span>
+              </div>
+              {group.entries.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="flex items-center gap-2 border-t border-hairline/40 px-2.5 py-[5px] text-[12px]"
+                >
+                  <span className="num w-[64px] shrink-0 text-[11px] text-faint">
+                    {entry.date.slice(5)}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">
+                    {entry.counterparty || entry.note}
+                  </span>
+                  <span className="num w-[80px] shrink-0 text-right">
+                    {formatCents(entry.amount, lang)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void unlinkRefund(entry.id).then(() => {
+                        setNote(t("ledger.cleanup.unlink"));
+                        load();
+                      })
+                    }
+                    className="shrink-0 text-[11px] text-faint hover:text-foreground"
+                  >
+                    {t("ledger.cleanup.unlink")}
+                  </button>
+                </div>
+              ))}
+            </div>
+          ))}
+
+          {report.refunds.pending.map((item) => (
+            <div
+              key={`pending-${item.refund.id}`}
+              className="flex items-center gap-2 overflow-hidden rounded-[7px] border border-hairline/70 px-2.5 py-[5px] text-[12px]"
+            >
+              <span className="num w-[64px] shrink-0 text-[11px] text-faint">
+                {item.refund.date.slice(5)}
+              </span>
+              <span className="min-w-0 flex-1 truncate" title={item.refund.note}>
+                {item.refund.counterparty || item.refund.note}
+              </span>
+              <span className="num w-[80px] shrink-0 text-right">
+                {formatCents(item.refund.amount, lang)}
+              </span>
+              {item.suggestion ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void linkRefund({
+                      entryId: item.suggestion!.id,
+                      sourceId: item.refund.id,
+                      amount: 0,
+                      date: "",
+                    })
+                      .then(load)
+                      .catch((err: unknown) => setNote(refundErrorText(err, t)))
+                  }
+                  className="shrink-0 text-[11px] text-faint hover:text-foreground"
+                >
+                  {t("ledger.cleanup.linkSuggestion", {
+                    name: `${item.suggestion.date.slice(5)} ${item.suggestion.counterparty || item.suggestion.note}`,
+                  })}
+                </button>
+              ) : (
+                <span className="shrink-0 text-[11px] text-faint">
+                  {t("ledger.cleanup.pendingRefund")}
+                </span>
+              )}
+            </div>
+          ))}
+        </Section>
+      ) : null}
     </div>
   );
 }
@@ -2431,6 +2544,9 @@ function EntriesTab({
   const rows = React.useMemo(() => {
     const q = query.trim().toLowerCase();
     return (ledger?.entries ?? []).filter((entry) => {
+      // A refund that now lives inside a purchase is not a row of its own any
+      // more; it is kept on disk (and out of totals) only so it can be unlinked.
+      if (entry.refundOf) return false;
       // A project's page is about that project, not about one month.
       if (projectId) {
         if (entry.projectId !== projectId) return false;
@@ -2997,9 +3113,11 @@ function EntryDetail({
   onBack: () => void;
   onEdit: (entry: LedgerEntry) => void;
 }) {
-  const { t, lang, ledger, linkRefund, setProject } = useLedger();
+  const { t, lang, ledger, linkRefund, unlinkRefund, setProject } = useLedger();
   const refunded = entry.refundedAmount ?? 0;
   const [linker, setLinker] = React.useState(false);
+  const [refundError, setRefundError] = React.useState<string | null>(null);
+  const autoLinked = (entry.refundLinks ?? []).some((link) => link.auto);
   // Which import brought this row in. The list stays quiet about sources, but
   // the detail page is where "where did this come from" belongs: the platform
   // and, when it can be identified, the file and its import time.
@@ -3048,6 +3166,23 @@ function EntryDetail({
             {refunded > 0 ? t("ledger.refund.relink") : t("ledger.refund.link")}
           </Button>
         ) : null}
+        {entry.kind === "expense" && refunded > 0 ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              setRefundError(null);
+              // Releases every refund on this row; the refund rows come back
+              // into circulation instead of being deleted.
+              void unlinkRefund(entry.id).catch((err: unknown) =>
+                setRefundError(String(err)),
+              );
+            }}
+          >
+            <X size={11} strokeWidth={2} />
+            {t("ledger.refund.unlink")}
+          </Button>
+        ) : null}
         <Button variant="secondary" size="sm" onClick={() => onEdit(entry)}>
           <Pencil size={11} strokeWidth={2} />
           {t("ledger.action.edit")}
@@ -3071,7 +3206,11 @@ function EntryDetail({
           (e) =>
             e.id !== entry.id &&
             (e.kind === "transfer" || e.kind === "income") &&
-            e.amount <= entry.amount &&
+            // A refund that already paid for something else must not be offered
+            // again: that is how one return ended up deducted twice.
+            !e.refundOf &&
+            !e.archived &&
+            e.amount <= entry.amount - refunded &&
             e.amount > 0 &&
             // Fund earnings and fund moves are not refunds: 余额宝 pays interest
             // daily, and those rows would otherwise crowd out — and be picked
@@ -3080,6 +3219,7 @@ function EntryDetail({
         )}
         onOpenChange={setLinker}
         onLink={async (input) => {
+          setRefundError(null);
           await linkRefund(input);
           setLinker(false);
         }}
@@ -3116,7 +3256,13 @@ function EntryDetail({
                 value: `+${formatCents(refunded, lang)}`,
               })}
             </span>
+            {autoLinked ? (
+              <span className="text-faint">{t("ledger.refund.autoHint")}</span>
+            ) : null}
           </span>
+        ) : null}
+        {refundError ? (
+          <span className="mt-1 text-[11.5px] text-[color:var(--red)]">{refundError}</span>
         ) : null}
       </div>
 
@@ -3583,8 +3729,10 @@ function RefundLinkDialog({
 
   const visible = scored.filter(({ candidate, days }) => {
     if (filter === "smart") {
-      // Within a plausible window and at most the purchase amount.
+      // Within a plausible window, at most the purchase amount — and actually
+      // a refund. A salary or a transfer between own accounts is never one.
       if (days > 45) return false;
+      if (!looksLikeRefund(candidate) && candidate.amount !== remaining) return false;
     }
     if (!query.trim()) return true;
     const hay = `${candidate.counterparty} ${candidate.note} ${candidate.category}`.toLowerCase();
@@ -3597,6 +3745,7 @@ function RefundLinkDialog({
 
   const submit = async () => {
     setBusy(true);
+    setError(null);
     try {
       if (mode === "list" && activeId) {
         await onLink({ entryId: entry.id, sourceId: activeId, amount: 0, date: "" });
@@ -3608,6 +3757,10 @@ function RefundLinkDialog({
         return;
       }
       await onLink({ entryId: entry.id, amount: Math.round(yuan * 100), date });
+    } catch (err) {
+      // The Rust side rejects a refund that is already spoken for or larger
+      // than what is left; saying which one it is beats a silent no-op.
+      setError(refundErrorText(err, t));
     } finally {
       setBusy(false);
     }

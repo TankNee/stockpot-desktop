@@ -202,7 +202,11 @@ Duplicates come from importing overlapping exports. The app never deletes a row
 here: it archives the copies and keeps one, and archived rows can be restored.
 
 ```sh
-# What the 整理账单 page would show: duplicate clusters and pay-later rows.
+# What the 整理账单 page would show: duplicate clusters, pay-later rows, and
+# refund problems.
+#   refunds.shared   one refund figure deducted from several purchases (rows
+#                    linked before refund rows were kept carry no source id)
+#   refunds.pending  refund rows nobody has claimed, each with a suggestion
 "$BIN" cli cleanup.report
 
 # Resolve every duplicate cluster at once: keep the row with the most
@@ -231,9 +235,20 @@ removed rows are gone, so prefer `cleanup.tidy` or `entries.archive`.
 "$BIN" cli entries.recategorize ID_A,ID_B "餐饮/咖啡"
 "$BIN" cli rules.apply
 
-# Link an incoming refund to the purchase it reverses. The refund row is folded
-# into the purchase (amount, date), so the purchase's cost drops by that amount.
+# Link an incoming refund to the purchase it reverses. The refund row is kept
+# (excluded, with `refundOf` set to the purchase) so the same refund can never
+# be deducted twice and a re-import cannot resurrect it. Errors:
+#   refund-already-used  the refund already pays for another purchase
+#   refund-too-large     more than the purchase has left to refund
+#   not-a-refund         the source row is an expense
 "$BIN" cli entries.link-refund PURCHASE_ID '{"sourceId":"REFUND_ID","amount":3000,"date":"2026-11-19"}'
+# With no sourceId the amount is typed in: {"amount":3000,"date":"..."}.
+# Amount 0 with no sourceId clears every link on the purchase.
+
+# Release a link (or all of them on a row). The refund row goes back into the
+# pool with its `refundOf` cleared.
+"$BIN" cli entries.unlink-refund PURCHASE_ID REFUND_ID
+"$BIN" cli entries.unlink-refund PURCHASE_ID
 ```
 
 ## Stocks and accounts

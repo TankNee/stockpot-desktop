@@ -286,6 +286,8 @@ interface LedgerContext {
   update: (id: string, input: EntryInput) => Promise<void>;
   remove: (id: string) => Promise<void>;
   linkRefund: (input: RefundLinkInput) => Promise<void>;
+  /** Release one refund link, or every link on a row. */
+  unlinkRefund: (entryId: string, sourceId?: string) => Promise<void>;
   cleanup: () => Promise<CleanupReport>;
   mergeEntries: (keep: string, remove: string[]) => Promise<void>;
   ignoreCleanup: (kind: "duplicate" | "repayment", key: string, ignored: boolean) => Promise<void>;
@@ -531,6 +533,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     update: (id, input) => run(() => ledgerApi.update(id, input)),
     remove: (id) => run(() => ledgerApi.remove(id)),
     linkRefund: (input) => run(() => ledgerApi.linkRefund(input)),
+    unlinkRefund: (entryId, sourceId) =>
+      run(() => ledgerApi.unlinkRefund(entryId, sourceId)),
     cleanup: () => ledgerApi.cleanup(),
     mergeEntries: (keep, remove) => run(() => ledgerApi.mergeEntries(keep, remove)),
     ignoreCleanup: (kind, key, ignored) =>

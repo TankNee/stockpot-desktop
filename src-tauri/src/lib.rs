@@ -1420,6 +1420,15 @@ async fn ledger_link_refund(
 }
 
 #[tauri::command]
+async fn ledger_unlink_refund(
+    app: AppHandle,
+    entry_id: String,
+    source_id: Option<String>,
+) -> Result<ledger::Ledger, String> {
+    with_ledger(&app, |l| l.unlink_refund(&entry_id, source_id))
+}
+
+#[tauri::command]
 async fn ledger_add_wallet(
     app: AppHandle,
     input: ledger::WalletInput,
@@ -1987,6 +1996,7 @@ pub fn run() {
             ledger_ai_classify,
             ledger_ai_preview,
             ledger_link_refund,
+            ledger_unlink_refund,
             ledger_add_wallet,
             ledger_update_wallet,
             ledger_delete_wallet,

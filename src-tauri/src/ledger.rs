@@ -51,6 +51,21 @@ pub struct Entry {
     /// `YYYY-MM-DD` of the latest matched refund, empty when none.
     #[serde(default)]
     pub refunded_at: String,
+    /// Every refund folded into this purchase, oldest first.
+    ///
+    /// `refunded_amount` is the sum of these; keeping the individual links is
+    /// what makes "which transaction did this money come from" answerable, and
+    /// what stops one refund from being spent twice. Rows imported before this
+    /// existed carry the total but no links — [`Ledger::refund_issues`] reports
+    /// them as unverified rather than silently trusting them.
+    #[serde(default)]
+    pub refund_links: Vec<RefundLink>,
+    /// On a *refund* row: the purchase it was folded into. Empty means the
+    /// money is still looking for a home. The row itself is never deleted —
+    /// dropping it would free its dedupe key, so the next import of the same
+    /// bill would re-create it and hand the same refund out again.
+    #[serde(default)]
+    pub refund_of: String,
     /// A human set this category. Automatic re-labelling leaves it alone, so
     /// the model only ever second-guesses labels it produced itself.
     #[serde(default)]
@@ -63,6 +78,32 @@ pub struct Entry {
 
 fn default_source() -> String {
     "manual".into()
+}
+
+/// One refund absorbed by a purchase.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefundLink {
+    /// The refund row this came from; empty for a figure the user typed.
+    #[serde(default)]
+    pub source_id: String,
+    /// Cents, never more than what the purchase had left to refund.
+    pub amount: i64,
+    /// `YYYY-MM-DD`
+    #[serde(default)]
+    pub date: String,
+    /// Matched by the importer rather than chosen by hand. Auto links are the
+    /// ones worth re-checking, so the UI marks them.
+    #[serde(default)]
+    pub auto: bool,
+    /// Whether the refund row was already out of the totals before it was
+    /// linked. Remembered so unlinking puts it back exactly as it was.
+    #[serde(default = "default_true")]
+    pub source_excluded: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// One balance the user tracks by hand: a card, a fund, a pension pot. Kept
@@ -1534,6 +1575,8 @@ impl LedgerState {
             archived: false,
             refunded_amount: 0,
             refunded_at: String::new(),
+            refund_links: Vec::new(),
+            refund_of: String::new(),
             category_locked: true,
             project_id: String::new(),
             created_at: now_stamp(),
@@ -1743,6 +1786,8 @@ impl LedgerState {
                 archived: false,
                 refunded_amount: refunded,
                 refunded_at,
+                refund_links: Vec::new(),
+                refund_of: String::new(),
                 // An import guess is exactly what re-labelling is for.
                 category_locked: false,
                 project_id: String::new(),
@@ -1752,38 +1797,46 @@ impl LedgerState {
         }
 
         for refund in pending_refunds {
-            match find_refund_target(&mut ledger.entries, &bill.source, &refund) {
-                Some(entry) => {
-                    entry.refunded_amount = (entry.refunded_amount + refund.amount).min(entry.amount);
-                    entry.refunded_at = refund.date.clone();
-                    refunds_linked += 1;
-                }
-                None => {
-                    // No purchase could be identified. Keep the movement visible
-                    // but out of the totals rather than inventing a match.
-                    ledger.entries.push(Entry {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        date: refund.date,
-                        time: refund.time,
-                        kind: "transfer".into(),
-                        amount: refund.amount,
-                        category: refund.category,
-                        account: refund.account,
-                        counterparty: refund.counterparty,
-                        note: refund.note,
-                        source: bill.source.clone(),
-                        external_id: refund.external_id,
-                        excluded: true,
-                        archived: false,
-                        refunded_amount: 0,
-                        refunded_at: String::new(),
-                        category_locked: false,
-                        project_id: String::new(),
-                        created_at: now_stamp(),
-                    });
-                    added += 1;
-                }
+            // The refund row is always kept, matched or not. It is the only
+            // record that this money came back, and its dedupe key is what
+            // stops a re-import from handing the same refund out a second time.
+            let mut row = Entry {
+                id: uuid::Uuid::new_v4().to_string(),
+                date: refund.date.clone(),
+                time: refund.time.clone(),
+                kind: refund.kind.clone(),
+                amount: refund.amount,
+                category: refund.category.clone(),
+                account: refund.account.clone(),
+                counterparty: refund.counterparty.clone(),
+                note: refund.note.clone(),
+                source: bill.source.clone(),
+                external_id: refund.external_id.clone(),
+                excluded: true,
+                archived: false,
+                refunded_amount: 0,
+                refunded_at: String::new(),
+                refund_links: Vec::new(),
+                refund_of: String::new(),
+                category_locked: false,
+                project_id: String::new(),
+                created_at: now_stamp(),
+            };
+            if let Some(entry) = find_refund_target(&mut ledger.entries, &bill.source, &refund) {
+                entry.refunded_amount = (entry.refunded_amount + refund.amount).min(entry.amount);
+                entry.refunded_at = refund.date.clone();
+                entry.refund_links.push(RefundLink {
+                    source_id: row.id.clone(),
+                    amount: refund.amount,
+                    date: refund.date.clone(),
+                    auto: true,
+                    source_excluded: true,
+                });
+                row.refund_of = entry.id.clone();
+                refunds_linked += 1;
             }
+            ledger.entries.push(row);
+            added += 1;
         }
         ledger.sort();
         // Imported rows can introduce labels that are not in the tree yet.
@@ -1840,34 +1893,143 @@ impl LedgerState {
     /// the figures directly. A zero amount clears the link.
     pub fn link_refund(&self, input: RefundLinkInput) -> Result<Ledger, String> {
         let mut ledger = self.ledger.lock().unwrap();
-        let source = input.source_id.as_deref().and_then(|id| {
-            ledger
-                .entries
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| (e.amount, e.date.clone(), e.id.clone()))
-        });
-        let amount = source.as_ref().map(|(a, _, _)| *a).unwrap_or(input.amount);
-        let date = source
-            .as_ref()
-            .map(|(_, d, _)| d.clone())
-            .unwrap_or(input.date.clone());
-        let Some(entry) = ledger.entries.iter_mut().find(|e| e.id == input.entry_id) else {
+        let Some(target) = ledger.entries.iter().position(|e| e.id == input.entry_id) else {
             return Err("missing-entry".into());
         };
-        if entry.kind != "expense" {
+        if ledger.entries[target].kind != "expense" {
             return Err("not-an-expense".into());
         }
+
+        // A zero amount with no source clears the row. Clearing releases the
+        // refund rows that fed it, so they can be attached elsewhere.
+        if input.source_id.is_none() && input.amount <= 0 {
+            let links = std::mem::take(&mut ledger.entries[target].refund_links);
+            for link in links {
+                release_refund_source(&mut ledger.entries, &link);
+            }
+            let entry = &mut ledger.entries[target];
+            entry.refunded_amount = 0;
+            entry.refunded_at = String::new();
+            return self.finish(ledger);
+        }
+
+        let mut source_excluded = true;
+        let (amount, date) = match input.source_id.as_deref() {
+            Some(id) => {
+                let Some(source) = ledger.entries.iter().find(|e| e.id == id) else {
+                    return Err("missing-refund".into());
+                };
+                if source.kind == "expense" {
+                    return Err("not-a-refund".into());
+                }
+                // One refund, one purchase. Without this the same row can be
+                // folded into a second expense and both look cheaper than they
+                // were — the exact bug this check exists to stop.
+                let used_elsewhere = ledger.entries.iter().any(|e| {
+                    e.id != input.entry_id
+                        && e.refund_links.iter().any(|link| link.source_id == id)
+                });
+                if source.refund_of != input.entry_id
+                    && (!source.refund_of.is_empty() || used_elsewhere)
+                {
+                    return Err("refund-already-used".into());
+                }
+                if ledger.entries[target]
+                    .refund_links
+                    .iter()
+                    .any(|link| link.source_id == id)
+                {
+                    return Ok(ledger.clone());
+                }
+                source_excluded = source.excluded;
+                (source.amount, source.date.clone())
+            }
+            None => (input.amount, input.date.clone()),
+        };
         if amount <= 0 {
+            return Err("missing-amount".into());
+        }
+        let remaining = ledger.entries[target].amount - ledger.entries[target].refunded_amount;
+        if amount > remaining {
+            return Err("refund-too-large".into());
+        }
+
+        if let Some(id) = input.source_id.as_deref() {
+            if let Some(source) = ledger.entries.iter_mut().find(|e| e.id == id) {
+                source.excluded = true;
+                source.refund_of = input.entry_id.clone();
+            }
+        }
+        let entry = &mut ledger.entries[target];
+        entry.refund_links.push(RefundLink {
+            source_id: input.source_id.clone().unwrap_or_default(),
+            amount,
+            date: date.clone(),
+            auto: false,
+            source_excluded,
+        });
+        entry.refunded_amount = (entry.refunded_amount + amount).min(entry.amount);
+        if date > entry.refunded_at {
+            entry.refunded_at = date;
+        }
+        self.finish(ledger)
+    }
+
+    /// Undo one link (or every link on a row when `source_id` is empty). The
+    /// refund row comes back into circulation instead of reappearing from a
+    /// re-import.
+    pub fn unlink_refund(&self, entry_id: &str, source_id: Option<String>) -> Result<Ledger, String> {
+        let mut ledger = self.ledger.lock().unwrap();
+        let Some(target) = ledger.entries.iter().position(|e| e.id == entry_id) else {
+            return Err("missing-entry".into());
+        };
+        let mut released: Vec<RefundLink> = Vec::new();
+        {
+            let entry = &mut ledger.entries[target];
+            match source_id {
+                Some(id) => {
+                    let mut kept: Vec<RefundLink> = Vec::new();
+                    for link in std::mem::take(&mut entry.refund_links) {
+                        if link.source_id == id {
+                            released.push(link);
+                        } else {
+                            kept.push(link);
+                        }
+                    }
+                    entry.refund_links = kept;
+                }
+                None => released = std::mem::take(&mut entry.refund_links),
+            }
+        }
+        for link in &released {
+            release_refund_source(&mut ledger.entries, link);
+        }
+        let entry = &mut ledger.entries[target];
+        if entry.refund_links.is_empty() {
+            // Rows imported before links were recorded only carry a total; a
+            // clear is the only way to take that figure back out.
             entry.refunded_amount = 0;
             entry.refunded_at = String::new();
         } else {
-            entry.refunded_amount = (entry.refunded_amount + amount).min(entry.amount);
-            entry.refunded_at = date;
+            entry.refunded_amount = entry
+                .refund_links
+                .iter()
+                .map(|link| link.amount)
+                .sum::<i64>()
+                .min(entry.amount);
+            entry.refunded_at = entry
+                .refund_links
+                .iter()
+                .map(|link| link.date.clone())
+                .max()
+                .unwrap_or_default();
         }
-        if let Some((_, _, id)) = source {
-            ledger.entries.retain(|e| e.id != id);
-        }
+        self.finish(ledger)
+    }
+
+    /// Sort, persist and hand back the document. Every refund mutation ends
+    /// here so the three call sites cannot drift apart.
+    fn finish(&self, mut ledger: std::sync::MutexGuard<'_, Ledger>) -> Result<Ledger, String> {
         ledger.sort();
         let snapshot = ledger.clone();
         self.persist(&snapshot)?;
@@ -1935,9 +2097,14 @@ impl LedgerState {
             .filter(|e| !e.excluded && !e.archived && is_repayment(e))
             .filter(|e| !ledger.ignored_repayments.contains(&e.id))
             .collect();
+        let refund_issues = find_refund_issues(&ledger.entries);
         serde_json::json!({
             "duplicates": duplicates,
             "repayments": repayments,
+            "refunds": {
+                "shared": refund_issues.0,
+                "pending": refund_issues.1,
+            },
             "total": ledger.entries.len(),
             "ignored": ledger.ignored_duplicates.len() + ledger.ignored_repayments.len(),
         })
@@ -2290,19 +2457,88 @@ impl LedgerState {
 /// platform, an expense that still has room for this refund, refund not before
 /// the purchase, and within a 45-day window. Exact amount beats a partial one,
 /// then the closest date wins.
+/// How alike two texts are, `0.0..=1.0`.
+///
+/// Refund rows repeat the merchant but rarely the whole note ("退款-某商品"
+/// against "某旗舰店"), so this compares normalised strings, then character
+/// bigrams. Cheap, predictable, and only ever used to *reject* a match — a
+/// better-scoring candidate just wins the tie.
+fn text_similarity(left: &str, right: &str) -> f64 {
+    fn clean(value: &str) -> String {
+        let lowered: String = value.chars().flat_map(|c| c.to_lowercase()).collect();
+        // "退款-xxx" / "已退还" carry no merchant information; keeping them
+        // would make every refund look 30% like every other refund.
+        let stripped = lowered
+            .replace("退款", "")
+            .replace("退货", "")
+            .replace("退还", "")
+            .replace("refund", "");
+        stripped.chars().filter(|c| c.is_alphanumeric()).collect()
+    }
+    fn grams(value: &str) -> std::collections::HashSet<String> {
+        let chars: Vec<char> = value.chars().collect();
+        if chars.len() < 2 {
+            return chars.iter().map(|c| c.to_string()).collect();
+        }
+        chars.windows(2).map(|w| w.iter().collect()).collect()
+    }
+    let a = clean(left);
+    let b = clean(right);
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    if a.contains(&b) || b.contains(&a) {
+        return 0.85;
+    }
+    let ga = grams(&a);
+    let gb = grams(&b);
+    if ga.is_empty() || gb.is_empty() {
+        return 0.0;
+    }
+    let shared = ga.iter().filter(|gram| gb.contains(*gram)).count();
+    (2.0 * shared as f64) / (ga.len() + gb.len()) as f64
+}
+
+/// Which purchase an incoming refund reverses.
+///
+/// Amount alone is not evidence: a ¥25 dental refund and a ¥25 transfer on the
+/// same day look identical, and matching "any smaller purchase within 45 days"
+/// is how a refund ends up deducted from an unrelated dinner. So the merchant
+/// has to look alike too — loosely for a full refund (the amounts already line
+/// up), strictly for a partial one. When nothing clears the bar the refund is
+/// left unlinked and shows up in 整理账单 instead of being attached to a guess.
 fn find_refund_target<'a>(
     entries: &'a mut [Entry],
     source: &str,
     refund: &ParsedRow,
 ) -> Option<&'a mut Entry> {
     let refund_date = chrono::NaiveDate::parse_from_str(&refund.date, "%Y-%m-%d").ok()?;
-    let mut best: Option<(usize, i64, i64)> = None; // (index, exact_rank, day_gap)
+    let refund_text = format!("{} {}", refund.counterparty, refund.note);
+    let index = refund_candidate(entries, source, refund_date, &refund_text, refund.amount)?;
+    Some(&mut entries[index])
+}
+
+/// The purchase an incoming refund most likely reverses, as an index.
+///
+/// Shared by the importer and by 整理账单's suggestions so both rank the same
+/// way — a suggestion the user cannot reproduce by hand reads as a bug.
+fn refund_candidate(
+    entries: &[Entry],
+    source: &str,
+    refund_date: chrono::NaiveDate,
+    refund_text: &str,
+    amount: i64,
+) -> Option<usize> {
+    let mut best: Option<(usize, bool, f64, i64)> = None;
     for (index, entry) in entries.iter().enumerate() {
-        if entry.source != source || entry.kind != "expense" || entry.excluded {
+        if entry.source != source || entry.kind != "expense" || entry.excluded || entry.archived {
             continue;
         }
         let remaining = entry.amount - entry.refunded_amount;
-        if remaining < refund.amount || remaining <= 0 {
+        if remaining <= 0 || remaining < amount {
             continue;
         }
         let Ok(entry_date) = chrono::NaiveDate::parse_from_str(&entry.date, "%Y-%m-%d") else {
@@ -2312,20 +2548,41 @@ fn find_refund_target<'a>(
         if !(0..=45).contains(&days) {
             continue;
         }
-        // 0 = the refund covers the row exactly, 1 = partial.
-        let exact = if remaining == refund.amount { 0 } else { 1 };
-        let candidate = (index, exact, days);
+        let exact = remaining == amount;
+        let similarity = text_similarity(
+            refund_text,
+            &format!("{} {}", entry.counterparty, entry.note),
+        );
+        let threshold = if exact { 0.15 } else { 0.34 };
+        if similarity < threshold {
+            continue;
+        }
+        let candidate = (index, exact, similarity, days);
         let better = match best {
             None => true,
-            Some((_, best_exact, best_days)) => {
-                exact < best_exact || (exact == best_exact && days < best_days)
+            Some((_, best_exact, best_similarity, best_days)) => {
+                exact > best_exact
+                    || (exact == best_exact
+                        && (similarity > best_similarity
+                            || (similarity == best_similarity && days < best_days)))
             }
         };
         if better {
             best = Some(candidate);
         }
     }
-    best.map(|(index, _, _)| &mut entries[index])
+    best.map(|(index, _, _, _)| index)
+}
+
+/// Put a refund row back into circulation after its purchase let go of it.
+fn release_refund_source(entries: &mut [Entry], link: &RefundLink) {
+    if link.source_id.is_empty() {
+        return;
+    }
+    if let Some(source) = entries.iter_mut().find(|e| e.id == link.source_id) {
+        source.refund_of.clear();
+        source.excluded = link.source_excluded;
+    }
 }
 
 /// Register a category (or a `group/leaf` path) that the user typed, creating
@@ -2499,6 +2756,94 @@ pub struct DuplicateGroup {
     /// `exact` when the merchant names match, `loose` when only the amount and
     /// a nearby date do.
     pub confidence: String,
+}
+
+/// One refund figure that several purchases claim.
+///
+/// Rows linked before refund rows were kept on disk carry only a total and a
+/// date, so the tool cannot say which of them is wrong — only that one amount
+/// returned on one day has been deducted more than once.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedRefund {
+    pub refunded_at: String,
+    pub amount: i64,
+    pub entries: Vec<Entry>,
+}
+
+/// A refund row nobody has claimed yet, with the purchase it most likely pays
+/// back so 整理账单 can offer a one-click link.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRefund {
+    pub refund: Entry,
+    pub suggestion: Option<Entry>,
+}
+
+/// Does this row read like money coming back? Separates refunds from the other
+/// excluded rows a bill contains — card repayments, account moves, fund
+/// earnings — which must never be offered as a refund to link.
+pub fn looks_like_refund(entry: &Entry) -> bool {
+    let hay = format!("{} {} {}", entry.category, entry.counterparty, entry.note).to_lowercase();
+    ["退款", "退货", "退还", "refund"].iter().any(|needle| hay.contains(needle))
+}
+
+/// The refund problems 整理账单 can act on: one figure deducted twice, and
+/// refund rows nobody has claimed.
+pub fn find_refund_issues(entries: &[Entry]) -> (Vec<SharedRefund>, Vec<PendingRefund>) {
+    // One figure, several purchases. Only possible on rows linked before the
+    // refund row was kept on disk: those carry a total but no record of which
+    // transaction paid it back, so the same money can sit on two purchases.
+    let mut buckets: std::collections::BTreeMap<(String, i64), Vec<Entry>> = Default::default();
+    for entry in entries {
+        if entry.archived || entry.refunded_amount <= 0 || entry.refunded_at.is_empty() {
+            continue;
+        }
+        if !entry.refund_links.is_empty() {
+            continue;
+        }
+        buckets
+            .entry((entry.refunded_at.clone(), entry.refunded_amount))
+            .or_default()
+            .push(entry.clone());
+    }
+    let mut shared: Vec<SharedRefund> = buckets
+        .into_iter()
+        .filter(|(_, rows)| rows.len() > 1)
+        .map(|((refunded_at, amount), entries)| SharedRefund {
+            refunded_at,
+            amount,
+            entries,
+        })
+        .collect();
+    shared.sort_by(|a, b| {
+        b.refunded_at
+            .cmp(&a.refunded_at)
+            .then(b.amount.cmp(&a.amount))
+    });
+
+    // Refund rows still looking for a purchase.
+    let mut pending: Vec<PendingRefund> = Vec::new();
+    for entry in entries {
+        if entry.archived || !entry.refund_of.is_empty() || entry.kind == "expense" {
+            continue;
+        }
+        if !looks_like_refund(entry) {
+            continue;
+        }
+        let Ok(date) = chrono::NaiveDate::parse_from_str(&entry.date, "%Y-%m-%d") else {
+            continue;
+        };
+        let text = format!("{} {}", entry.counterparty, entry.note);
+        let suggestion = refund_candidate(entries, &entry.source, date, &text, entry.amount)
+            .map(|index| entries[index].clone());
+        pending.push(PendingRefund {
+            refund: entry.clone(),
+            suggestion,
+        });
+    }
+    pending.sort_by(|a, b| b.refund.date.cmp(&a.refund.date));
+    (shared, pending)
 }
 
 /// Rows that look like the same purchase billed twice — the usual cause is
@@ -2794,14 +3139,126 @@ mod tests {
 2025-07-01 10:00:00,购物,某店,耳机,支出,199.00,余额,交易成功,P1\n\
 2025-07-04 09:00:00,退款,某店,退款-耳机,不计收支,199.00,余额,退款成功,R1\n";
         let outcome = state.import("alipay.csv", bill.as_bytes()).unwrap();
-        assert_eq!(outcome.added, 1, "the refund is folded into the purchase");
+        assert_eq!(outcome.added, 2, "the purchase and the refund row it paid back");
         assert_eq!(outcome.refunds_linked, 1);
-        let entry = &outcome.ledger.entries[0];
-        assert_eq!(entry.kind, "expense");
+        let entry = outcome
+            .ledger
+            .entries
+            .iter()
+            .find(|e| e.kind == "expense")
+            .expect("purchase");
         assert_eq!(entry.refunded_amount, 19900);
         assert_eq!(entry.refunded_at, "2025-07-04");
+        assert_eq!(entry.refund_links.len(), 1);
+
+        // The refund row stays behind as the record of where the money came
+        // from, out of the totals but keeping its dedupe key.
+        let refund = outcome
+            .ledger
+            .entries
+            .iter()
+            .find(|e| e.kind != "expense")
+            .expect("refund row");
+        assert!(refund.excluded);
+        assert_eq!(refund.refund_of, entry.id);
+
+        // Re-importing the same bill must not hand the refund out again — this
+        // is exactly how one refund used to end up deducted from two purchases.
+        let again = state.import("alipay.csv", bill.as_bytes()).unwrap();
+        assert_eq!(again.duplicates, 2);
+        assert_eq!(again.refunds_linked, 0);
+        let entry = again
+            .ledger
+            .entries
+            .iter()
+            .find(|e| e.kind == "expense")
+            .expect("purchase");
+        assert_eq!(entry.refunded_amount, 19900);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refund_never_lands_on_an_unrelated_purchase() {
+        let (state, dir) = temp_state();
+        // 25 元 returned by a dental clinic, no dental purchase in the bill. The
+        // old matcher only looked at "some expense within 45 days that could
+        // absorb 25 元", which happily deducted it from a dinner.
+        let bill = "交易时间,交易分类,交易对方,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号\n\
+2025-07-01 10:00:00,餐饮美食,费大厨,晚饭,支出,189.00,余额,交易成功,P1\n\
+2025-07-04 09:00:00,退款,中大口腔,退款-诊查费,不计收支,25.00,余额,退款成功,R1\n";
+        let outcome = state.import("alipay.csv", bill.as_bytes()).unwrap();
+        assert_eq!(outcome.refunds_linked, 0);
+        let dinner = outcome
+            .ledger
+            .entries
+            .iter()
+            .find(|e| e.kind == "expense")
+            .expect("dinner");
+        assert_eq!(dinner.refunded_amount, 0, "unrelated bill stays untouched");
+        let refund = outcome
+            .ledger
+            .entries
+            .iter()
+            .find(|e| e.kind != "expense")
+            .expect("refund row");
+        assert!(refund.refund_of.is_empty());
+
+        // It is not lost: 整理账单 offers it with the purchase it most likely
+        // pays back, and here there is no candidate to offer.
+        let (_, pending) = find_refund_issues(&outcome.ledger.entries);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].suggestion.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_same_refund_amount_on_two_purchases_is_reported() {
+        // Legacy shape: a total and a date, no record of which refund paid it.
+        let mut purchase = Entry {
+            id: "a".into(),
+            date: "2025-07-01".into(),
+            time: String::new(),
+            kind: "expense".into(),
+            amount: 36500,
+            category: "转账".into(),
+            account: String::new(),
+            counterparty: "甲".into(),
+            note: String::new(),
+            source: "wechat".into(),
+            external_id: String::new(),
+            excluded: false,
+            archived: false,
+            refunded_amount: 36500,
+            refunded_at: "2025-07-03".into(),
+            refund_links: Vec::new(),
+            refund_of: String::new(),
+            category_locked: false,
+            project_id: String::new(),
+            created_at: String::new(),
+        };
+        let mut twin = purchase.clone();
+        twin.id = "b".into();
+        purchase.id = "a".into();
+        let (shared, pending) = find_refund_issues(&[purchase, twin]);
+        assert!(pending.is_empty());
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].amount, 36500);
+        assert_eq!(shared[0].entries.len(), 2);
+
+        // With the link recorded there is nothing to report: one refund, one
+        // purchase, and the second row could not have been linked at all.
+        let mut linked = shared[0].entries[0].clone();
+        linked.refund_links.push(RefundLink {
+            source_id: "r1".into(),
+            amount: 36500,
+            date: "2025-07-03".into(),
+            auto: true,
+            source_excluded: true,
+        });
+        let (shared, _) = find_refund_issues(&[linked]);
+        assert!(shared.is_empty());
     }
 
     #[test]
@@ -2909,12 +3366,26 @@ mod tests {
         assert_eq!(linked.entries[0].refunded_amount, 5000);
         assert_eq!(linked.entries[0].refunded_at, "2025-07-03");
 
-        // Linking the rest caps at the purchase amount.
+        // Linking more than the purchase cost is refused outright: silently
+        // capping it hid the fact that the refund belonged to another row.
+        assert_eq!(
+            state
+                .link_refund(RefundLinkInput {
+                    entry_id: entry_id.clone(),
+                    source_id: None,
+                    amount: 99900,
+                    date: "2025-07-04".into(),
+                })
+                .unwrap_err(),
+            "refund-too-large"
+        );
+
+        // The rest of a partial refund is still allowed, up to the amount.
         let capped = state
             .link_refund(RefundLinkInput {
                 entry_id: entry_id.clone(),
                 source_id: None,
-                amount: 99900,
+                amount: 14900,
                 date: "2025-07-04".into(),
             })
             .unwrap();
@@ -2970,14 +3441,65 @@ mod tests {
         let linked = state
             .link_refund(RefundLinkInput {
                 entry_id: entry_id.clone(),
-                source_id: Some(refund_id),
+                source_id: Some(refund_id.clone()),
                 amount: 0,
                 date: String::new(),
             })
             .unwrap();
-        assert_eq!(linked.entries.len(), 1, "the refund row is folded in");
-        assert_eq!(linked.entries[0].refunded_amount, 8800);
-        assert_eq!(linked.entries[0].refunded_at, "2025-07-05");
+        assert_eq!(linked.entries.len(), 2, "the refund row is kept as the record");
+        let purchase = linked.entries.iter().find(|e| e.id == entry_id).unwrap();
+        assert_eq!(purchase.refunded_amount, 8800);
+        assert_eq!(purchase.refunded_at, "2025-07-05");
+        let refund_row = linked.entries.iter().find(|e| e.id == refund_id).unwrap();
+        assert_eq!(refund_row.refund_of, entry_id);
+        assert!(refund_row.excluded);
+
+        // The same refund cannot pay for a second purchase.
+        let other_purchase = state
+            .add(EntryInput {
+                date: "2025-07-02".into(),
+                kind: "expense".into(),
+                amount: 8800,
+                category: "购物".into(),
+                counterparty: "甲店".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let second_id = other_purchase
+            .entries
+            .iter()
+            .find(|e| e.kind == "expense" && e.date == "2025-07-02")
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(
+            state
+                .link_refund(RefundLinkInput {
+                    entry_id: second_id.clone(),
+                    source_id: Some(refund_id.clone()),
+                    amount: 0,
+                    date: String::new(),
+                })
+                .unwrap_err(),
+            "refund-already-used"
+        );
+
+        // Unlinking hands the refund row back, still excluded, ready to be
+        // attached somewhere else.
+        let released = state.unlink_refund(&entry_id, None).unwrap();
+        let purchase = released.entries.iter().find(|e| e.id == entry_id).unwrap();
+        assert_eq!(purchase.refunded_amount, 0);
+        let refund_row = released.entries.iter().find(|e| e.id == refund_id).unwrap();
+        assert!(refund_row.refund_of.is_empty());
+        assert!(refund_row.excluded);
+        assert!(state
+            .link_refund(RefundLinkInput {
+                entry_id: second_id,
+                source_id: Some(refund_id),
+                amount: 0,
+                date: String::new(),
+            })
+            .is_ok());
 
         // Only expenses can carry a refund.
         let other = state
@@ -3406,6 +3928,8 @@ mod tests {
                 archived: false,
                 refunded_amount: 0,
                 refunded_at: String::new(),
+                refund_links: Vec::new(),
+                refund_of: String::new(),
                 category_locked: false,
                 project_id: String::new(),
                 created_at: "2025-07-01T00:00:00".into(),
@@ -3453,6 +3977,8 @@ mod tests {
             archived: false,
             refunded_amount: 0,
             refunded_at: String::new(),
+            refund_links: Vec::new(),
+            refund_of: String::new(),
             category_locked: false,
             project_id: String::new(),
             created_at: "2025-07-10T00:00:00".into(),
@@ -3668,6 +4194,8 @@ mod tests {
                 archived: false,
                 refunded_amount: 0,
                 refunded_at: String::new(),
+                refund_links: Vec::new(),
+                refund_of: String::new(),
                 category_locked: false,
                 project_id: String::new(),
                 created_at: "2024-03-01T12:00:00".into(),
@@ -3761,6 +4289,8 @@ mod tests {
             archived: false,
             refunded_amount: 0,
             refunded_at: String::new(),
+            refund_links: Vec::new(),
+            refund_of: String::new(),
             category_locked: false,
             project_id: String::new(),
             created_at: "2024-03-01T12:00:00".into(),

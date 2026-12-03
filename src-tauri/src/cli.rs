@@ -62,6 +62,7 @@ Commands:
   entries.archive IDS true|false   set aside / restore a row (nothing is deleted)
   entries.recategorize IDS CATEGORY
   entries.link-refund ENTRY_ID JSON   JSON: {"sourceId":"ID","amount":cents,"date":"YYYY-MM-DD"}
+  entries.unlink-refund ENTRY_ID [SOURCE_ID]   release one link, or all of them
   projects.list | projects.add JSON | projects.update ID JSON
   projects.delete ID
   wallets.list | wallets.add JSON | wallets.update ID JSON | wallets.delete ID
@@ -522,6 +523,12 @@ fn apply_ledger_command(options: &Options, command: &[String]) -> Result<Value, 
                 date: string_value(&map, "date")?,
             };
             Ok(json!(state.link_refund(input)?))
+        }
+        // Release a refund, or every refund on a row when no source is named.
+        "entries.unlink-refund" => {
+            let entry_id = argument(command, 1, "id")?;
+            let source_id = command.get(2).cloned().filter(|id| !id.trim().is_empty());
+            Ok(json!(state.unlink_refund(&entry_id, source_id)?))
         }
         "rules.apply" => Ok(json!(state.apply_rules_to_all()?)),
         // 整理账单, one command per action the page offers.

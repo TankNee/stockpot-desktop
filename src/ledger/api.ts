@@ -354,19 +354,57 @@ export const ledgerApi = {
       const source = input.sourceId
         ? ledger.entries.find((e) => e.id === input.sourceId)
         : undefined;
+      if (input.sourceId && !source) throw new Error("missing-refund");
+      if (source?.refundOf && source.refundOf !== entry.id) {
+        throw new Error("refund-already-used");
+      }
       const amount = source ? source.amount : input.amount;
       const date = source ? source.date : input.date;
       if (amount <= 0) {
+        for (const link of entry.refundLinks ?? []) {
+          const row = ledger.entries.find((e) => e.id === link.sourceId);
+          if (row) row.refundOf = "";
+        }
+        entry.refundLinks = [];
         entry.refundedAmount = 0;
         entry.refundedAt = "";
       } else {
-        entry.refundedAmount = Math.min(entry.amount, (entry.refundedAmount ?? 0) + amount);
+        const remaining = entry.amount - (entry.refundedAmount ?? 0);
+        if (amount > remaining) throw new Error("refund-too-large");
+        entry.refundLinks = [
+          ...(entry.refundLinks ?? []),
+          { sourceId: source?.id ?? "", amount, date },
+        ];
+        entry.refundedAmount = (entry.refundedAmount ?? 0) + amount;
         entry.refundedAt = date;
+        if (source) {
+          source.excluded = true;
+          source.refundOf = entry.id;
+        }
       }
-      if (source) ledger.entries = ledger.entries.filter((e) => e.id !== source.id);
       return saveDemo(ledger);
     }
     return invoke<Ledger>("ledger_link_refund", { input });
+  },
+
+  async unlinkRefund(entryId: string, sourceId?: string): Promise<Ledger> {
+    if (!isTauri) {
+      const ledger = loadDemo();
+      const entry = ledger.entries.find((e) => e.id === entryId);
+      if (!entry) throw new Error("missing-entry");
+      const links = entry.refundLinks ?? [];
+      const kept = sourceId ? links.filter((l) => l.sourceId !== sourceId) : [];
+      for (const link of links) {
+        if (kept.includes(link)) continue;
+        const row = ledger.entries.find((e) => e.id === link.sourceId);
+        if (row) row.refundOf = "";
+      }
+      entry.refundLinks = kept;
+      entry.refundedAmount = kept.reduce((sum, l) => sum + l.amount, 0);
+      entry.refundedAt = kept.map((l) => l.date).sort().at(-1) ?? "";
+      return saveDemo(ledger);
+    }
+    return invoke<Ledger>("ledger_unlink_refund", { entryId, sourceId });
   },
 
   async addWallet(input: WalletInput): Promise<Ledger> {

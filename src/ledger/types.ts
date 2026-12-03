@@ -26,6 +26,11 @@ export interface LedgerEntry {
   refundedAmount?: number;
   /** `YYYY-MM-DD` of the latest linked refund. */
   refundedAt?: string;
+  /** Every refund folded into this row, oldest first. Rows imported before
+   *  links were recorded carry a total but an empty list. */
+  refundLinks?: RefundLink[];
+  /** On a refund row: the purchase it was folded into. */
+  refundOf?: string;
   /** A human chose this category; automatic re-labelling skips it. */
   categoryLocked?: boolean;
   createdAt: string;
@@ -62,6 +67,16 @@ export interface Wallet {
   balance: number;
   note: string;
   updatedAt: string;
+}
+
+/** One refund absorbed by a purchase. */
+export interface RefundLink {
+  /** The refund row it came from; empty for a figure typed by hand. */
+  sourceId: string;
+  amount: number;
+  date: string;
+  /** Matched by the importer rather than chosen by hand. */
+  auto?: boolean;
 }
 
 export interface RefundLinkInput {
@@ -239,9 +254,24 @@ export interface DuplicateGroup {
   confidence: string;
 }
 
+/** One refund figure that several purchases claim. Legacy rows carry only a
+ *  total and a date, so the tool cannot say which purchase is the wrong one. */
+export interface SharedRefund {
+  refundedAt: string;
+  amount: number;
+  entries: LedgerEntry[];
+}
+
+/** A refund row nobody has claimed, with the purchase it most likely pays back. */
+export interface PendingRefund {
+  refund: LedgerEntry;
+  suggestion: LedgerEntry | null;
+}
+
 export interface CleanupReport {
   duplicates: DuplicateGroup[];
   repayments: LedgerEntry[];
+  refunds?: { shared: SharedRefund[]; pending: PendingRefund[] };
   total: number;
   /** How many findings the user has already dismissed. */
   ignored: number;
