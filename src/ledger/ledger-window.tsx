@@ -3960,7 +3960,7 @@ function EntryDialog({
   /** Lets the detail page refresh itself after an edit. */
   onSaved?: (entry: LedgerEntry | null) => void;
 }) {
-  const { t, add, update, ledger, setProject } = useLedger();
+  const { t, lang, add, update, ledger, setProject } = useLedger();
   const [projectId, setProjectId] = React.useState("");
   const [kind, setKind] = React.useState<EntryKind>("expense");
   const [date, setDate] = React.useState(todayISO());
@@ -4016,6 +4016,15 @@ function EntryDialog({
     }
     if (!date) {
       setError(t("ledger.form.needDate"));
+      return;
+    }
+    // 已退的钱不可能比这单还多：放过去会让这笔的净支出变成负数，月合计跟着
+    // 往下掉。要改小就先解开退款关联，别在这里硬塞。
+    const refundedCents = entry?.refundedAmount ?? 0;
+    if (refundedCents > 0 && Math.round(yuan * 100) < refundedCents) {
+      setError(
+        t("ledger.form.amountBelowRefund", { value: formatCents(refundedCents, lang) }),
+      );
       return;
     }
     const input: EntryInput = {

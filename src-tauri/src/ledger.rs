@@ -1606,6 +1606,11 @@ impl LedgerState {
             entry.kind = input.kind;
         }
         if input.amount > 0 {
+            // 金额不能改到比已退金额还小：那样这笔的「净支出」会变成负数，
+            // 月合计跟着往下掉，看着像白拿钱。要改就先解开退款关联。
+            if input.amount < entry.refunded_amount {
+                return Err(format!("amount-below-refunded:{}", entry.refunded_amount));
+            }
             entry.amount = input.amount;
         }
         if !input.category.is_empty() {
@@ -1623,14 +1628,62 @@ impl LedgerState {
         Ok(snapshot)
     }
 
+    /// Remove one row.
+    ///
+    /// Both directions of a refund link have to be unwound, otherwise deleting
+    /// either half leaves money that the UI will not show:
+    /// - delete a purchase → its refund rows are still `excluded`, and they are
+    ///   hidden from the list by `refund_of`, so the refund vanishes from every
+    ///   total without a trace;
+    /// - delete a refund row → the purchase keeps the `refunded_amount` and a
+    ///   link to a row that no longer exists.
     pub fn delete(&self, id: &str) -> Result<Ledger, String> {
         let mut ledger = self.ledger.lock().unwrap();
-        let before = ledger.entries.len();
-        ledger.entries.retain(|e| e.id != id);
-        if ledger.entries.len() == before {
+        if !ledger.entries.iter().any(|e| e.id == id) {
             return Err("missing-entry".into());
         }
+        // Purchases: every refund folded into this row goes back into the book
+        // as ordinary income, the same way unlinking treats it.
+        let mut released: Vec<String> = ledger
+            .entries
+            .iter()
+            .filter(|e| e.refund_of == id)
+            .map(|e| e.id.clone())
+            .collect();
+        if let Some(entry) = ledger.entries.iter().find(|e| e.id == id) {
+            for link in &entry.refund_links {
+                if !released.contains(&link.source_id) {
+                    released.push(link.source_id.clone());
+                }
+            }
+        }
+        for row in ledger.entries.iter_mut() {
+            if released.contains(&row.id) {
+                row.refund_of.clear();
+                row.excluded = false;
+            }
+        }
+        ledger.entries.retain(|e| e.id != id);
+        // Refund rows: take the amount back off whichever purchase was using it.
+        for entry in ledger.entries.iter_mut() {
+            if let Some(index) = entry.refund_links.iter().position(|l| l.source_id == id) {
+                entry.refund_links.remove(index);
+                entry.refunded_amount = entry
+                    .refund_links
+                    .iter()
+                    .map(|l| l.amount)
+                    .sum::<i64>()
+                    .min(entry.amount);
+                entry.refunded_at = entry
+                    .refund_links
+                    .iter()
+                    .map(|l| l.date.clone())
+                    .max()
+                    .unwrap_or_default();
+            }
+        }
         let snapshot = ledger.clone();
+        drop(ledger);
         self.persist(&snapshot)?;
         Ok(snapshot)
     }
@@ -1655,20 +1708,17 @@ impl LedgerState {
         }
         let ledger = self.ledger.lock().unwrap();
         // The same key the importer dedupes on, so the count matches the real run.
-        let seen: std::collections::HashSet<String> = ledger
-            .entries
-            .iter()
-            .map(|e| duplicate_key(&e.source, &e.external_id, &e.date, e.amount, &e.counterparty))
-            .collect();
+        let mut seen = SeenKeys::from_entries(&ledger.entries);
         let mut duplicates = 0usize;
-        let mut fresh_keys = std::collections::HashSet::new();
         let mut dates: Vec<&str> = Vec::new();
         let mut sample = Vec::new();
         let mut expense = 0i64;
         let mut income = 0i64;
         for row in &bill.entries {
-            let key = duplicate_key(&bill.source, &row.external_id, &row.date, row.amount, &row.counterparty);
-            if seen.contains(&key) || !fresh_keys.insert(key) {
+            // `admit` already counts rows seen earlier in this same file, so one
+            // call covers both "in the book" and "twice in this export".
+            let fresh = seen.admit(&bill.source, &row.external_id, &row.date, &row.time, row.amount, &row.counterparty);
+            if !fresh {
                 duplicates += 1;
                 continue;
             }
@@ -1718,11 +1768,7 @@ impl LedgerState {
             return Err("unrecognised-bill".into());
         }
         let mut ledger = self.ledger.lock().unwrap();
-        let mut seen: std::collections::HashSet<String> = ledger
-            .entries
-            .iter()
-            .map(|e| duplicate_key(&e.source, &e.external_id, &e.date, e.amount, &e.counterparty))
-            .collect();
+        let mut seen = SeenKeys::from_entries(&ledger.entries);
         let mut added = 0usize;
         let mut new_ids: Vec<String> = Vec::new();
         let mut duplicates = 0usize;
@@ -1733,16 +1779,16 @@ impl LedgerState {
         let mut pending_refunds: Vec<ParsedRow> = Vec::new();
 
         for row in bill.entries {
-            let key = duplicate_key(&bill.source, &row.external_id, &row.date, row.amount, &row.counterparty);
+            let fresh = seen.admit(&bill.source, &row.external_id, &row.date, &row.time, row.amount, &row.counterparty);
             if row.refund_incoming {
-                if !seen.insert(key) {
+                if !fresh {
                     duplicates += 1;
                 } else {
                     pending_refunds.push(row);
                 }
                 continue;
             }
-            if !seen.insert(key) {
+            if !fresh {
                 duplicates += 1;
                 continue;
             }
@@ -2902,15 +2948,88 @@ pub fn find_duplicates(entries: &[Entry]) -> Vec<DuplicateGroup> {
     groups
 }
 
-fn duplicate_key(source: &str, external_id: &str, date: &str, amount: i64, counterparty: &str) -> String {
+fn duplicate_key(
+    source: &str,
+    external_id: &str,
+    date: &str,
+    time: &str,
+    amount: i64,
+    counterparty: &str,
+) -> String {
     if !external_id.is_empty() {
         // The platform's transaction number alone. Prefixing it with the source
         // label meant that re-importing the same file after changing the source
         // (or after a wrong auto-detection) looked like a whole new bill; the
         // ids themselves never collide across platforms.
+        return format!("id:{external_id}");
+    }
+    // 时间必须进键：同一天在同一个店买两次同样的东西（两杯咖啡、两趟地铁）
+    // 很常见，只按 日期+金额+对方 去重会把其中一笔当成重复行丢掉——账单上少了
+    // 钱，还看不出少的是哪一笔。
+    if time.trim().is_empty() {
+        format!("{source}:{date}:{amount}:{counterparty}")
+    } else {
+        format!("{source}:{date}:{time}:{amount}:{counterparty}")
+    }
+}
+
+/// The key before time was part of it. Rows written by an older build carry no
+/// time in their key, so they answer to both spellings; otherwise the first
+/// re-import after upgrading would duplicate every one of them.
+fn legacy_duplicate_key(source: &str, external_id: &str, date: &str, amount: i64, counterparty: &str) -> String {
+    if !external_id.is_empty() {
         format!("id:{external_id}")
     } else {
         format!("{source}:{date}:{amount}:{counterparty}")
+    }
+}
+
+/// The keys already taken, so an import can tell a repeat from a second
+/// purchase.
+///
+/// Two sets, because the key gained a time component: rows saved before that
+/// carry no time and would otherwise miss their own repeat. They go in the
+/// loose set, which ignores time — a row that never recorded the hour cannot
+/// claim to be a different purchase from the one in the file.
+#[derive(Default)]
+struct SeenKeys {
+    exact: std::collections::HashSet<String>,
+    loose: std::collections::HashSet<String>,
+}
+
+impl SeenKeys {
+    fn from_entries(entries: &[Entry]) -> Self {
+        let mut seen = Self::default();
+        for entry in entries {
+            seen.add(
+                &entry.source,
+                &entry.external_id,
+                &entry.date,
+                &entry.time,
+                entry.amount,
+                &entry.counterparty,
+            );
+        }
+        seen
+    }
+
+    fn add(&mut self, source: &str, external_id: &str, date: &str, time: &str, amount: i64, counterparty: &str) {
+        self.exact.insert(duplicate_key(source, external_id, date, time, amount, counterparty));
+        if time.trim().is_empty() && external_id.is_empty() {
+            self.loose
+                .insert(legacy_duplicate_key(source, external_id, date, amount, counterparty));
+        }
+    }
+
+    /// `false` when this row is already in the book.
+    fn admit(&mut self, source: &str, external_id: &str, date: &str, time: &str, amount: i64, counterparty: &str) -> bool {
+        let key = duplicate_key(source, external_id, date, time, amount, counterparty);
+        let loose = legacy_duplicate_key(source, external_id, date, amount, counterparty);
+        if self.exact.contains(&key) || self.loose.contains(&loose) {
+            return false;
+        }
+        self.add(source, external_id, date, time, amount, counterparty);
+        true
     }
 }
 
@@ -3175,6 +3294,103 @@ mod tests {
             .expect("purchase");
         assert_eq!(entry.refunded_amount, 19900);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_a_purchase_puts_its_refund_back_in_the_book() {
+        let (state, dir) = temp_state();
+        let bill = "交易时间,交易分类,交易对方,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号\n\
+2025-07-01 10:00:00,购物,某店,耳机,支出,199.00,余额,交易成功,P1\n\
+2025-07-04 09:00:00,退款,某店,退款-耳机,不计收支,199.00,余额,退款成功,R1\n";
+        let outcome = state.import("alipay.csv", bill.as_bytes()).unwrap();
+        let purchase = outcome
+            .ledger
+            .entries
+            .iter()
+            .find(|e| e.kind == "expense")
+            .unwrap()
+            .id
+            .clone();
+        let after = state.delete(&purchase).unwrap();
+        let refund = after.entries.iter().find(|e| e.id != purchase).expect("refund row");
+        // 以前退款行会一直停在 excluded，又被 refund_of 挡在列表外：这笔钱既不算
+        // 收入也不抵扣，界面上完全找不到它。
+        assert!(!refund.excluded);
+        assert_eq!(refund.refund_of, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_a_refund_row_takes_the_amount_off_the_purchase() {
+        let (state, dir) = temp_state();
+        let bill = "交易时间,交易分类,交易对方,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号\n\
+2025-07-01 10:00:00,购物,某店,耳机,支出,199.00,余额,交易成功,P1\n\
+2025-07-04 09:00:00,退款,某店,退款-耳机,不计收支,199.00,余额,退款成功,R1\n";
+        let outcome = state.import("alipay.csv", bill.as_bytes()).unwrap();
+        let refund = outcome
+            .ledger
+            .entries
+            .iter()
+            .find(|e| e.kind != "expense")
+            .unwrap()
+            .id
+            .clone();
+        let after = state.delete(&refund).unwrap();
+        let purchase = after.entries.iter().find(|e| e.kind == "expense").unwrap();
+        assert_eq!(purchase.refunded_amount, 0);
+        assert_eq!(purchase.refunded_at, "");
+        assert!(purchase.refund_links.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_amount_cannot_drop_below_what_was_refunded() {
+        let (state, dir) = temp_state();
+        let bill = "交易时间,交易分类,交易对方,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号\n\
+2025-07-01 10:00:00,购物,某店,耳机,支出,199.00,余额,交易成功,P1\n\
+2025-07-04 09:00:00,退款,某店,退款-耳机,不计收支,100.00,余额,退款成功,R1\n";
+        let outcome = state.import("alipay.csv", bill.as_bytes()).unwrap();
+        let purchase = outcome.ledger.entries.iter().find(|e| e.kind == "expense").unwrap().clone();
+        assert_eq!(purchase.refunded_amount, 10000);
+        let error = state
+            .update(
+                &purchase.id,
+                EntryInput {
+                    date: purchase.date.clone(),
+                    time: purchase.time.clone(),
+                    kind: "expense".into(),
+                    amount: 5000,
+                    category: String::new(),
+                    account: String::new(),
+                    counterparty: String::new(),
+                    note: String::new(),
+                    excluded: false,
+                },
+            )
+            .unwrap_err();
+        assert!(error.starts_with("amount-below-refunded"), "{error}");
+        // 改大是可以的。
+        let ok = state
+            .update(
+                &purchase.id,
+                EntryInput {
+                    date: purchase.date.clone(),
+                    time: purchase.time.clone(),
+                    kind: "expense".into(),
+                    amount: 25900,
+                    category: String::new(),
+                    account: String::new(),
+                    counterparty: String::new(),
+                    note: String::new(),
+                    excluded: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            ok.entries.iter().find(|e| e.id == purchase.id).unwrap().amount,
+            25900
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3895,13 +4111,60 @@ mod tests {
     fn the_same_bill_is_not_reimported_under_another_source() {
         // Re-importing a file after changing the source label must still count
         // as duplicates: the platform transaction number identifies the row.
-        let key_wechat = duplicate_key("wechat", "4200001234567890", "2026-11-01", 1250, "早餐店");
-        let key_alipay = duplicate_key("alipay", "4200001234567890", "2026-11-01", 1250, "早餐店");
+        let key_wechat = duplicate_key("wechat", "4200001234567890", "2026-11-01", "", 1250, "早餐店");
+        let key_alipay = duplicate_key("alipay", "4200001234567890", "2026-11-01", "", 1250, "早餐店");
         assert_eq!(key_wechat, key_alipay);
         // Rows without an id still fall back to the inferred signature.
-        let a = duplicate_key("wechat", "", "2026-11-01", 1250, "早餐店");
-        let b = duplicate_key("alipay", "", "2026-11-01", 1250, "早餐店");
+        let a = duplicate_key("wechat", "", "2026-11-01", "", 1250, "早餐店");
+        let b = duplicate_key("alipay", "", "2026-11-01", "", 1250, "早餐店");
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn two_purchases_at_the_same_shop_on_the_same_day_both_survive() {
+        // 同一天上午和下午各买一杯 19 块的咖啡：账单里没有订单号时，只看
+        // 日期+金额+商户会把下午那杯当成重复丢掉，钱就少了一笔。
+        let morning = duplicate_key("wechat", "", "2026-11-01", "08:12", 1900, "瑞幸咖啡");
+        let afternoon = duplicate_key("wechat", "", "2026-11-01", "15:40", 1900, "瑞幸咖啡");
+        assert_ne!(morning, afternoon);
+        // 同一行的两次导入仍然重合。
+        assert_eq!(
+            morning,
+            duplicate_key("wechat", "", "2026-11-01", "08:12", 1900, "瑞幸咖啡")
+        );
+    }
+
+    #[test]
+    fn rows_saved_before_time_was_in_the_key_still_match() {
+        // 旧版本存下来的行没有时间，key 里也就没有时间那一段；升级后重新导入
+        // 同一份账单不能把它们再插一遍。
+        let old = Entry {
+            id: "old".into(),
+            date: "2026-11-01".into(),
+            time: String::new(),
+            kind: "expense".into(),
+            amount: 1900,
+            category: "餐饮/咖啡".into(),
+            account: "零钱".into(),
+            counterparty: "瑞幸咖啡".into(),
+            note: String::new(),
+            source: "wechat".into(),
+            external_id: String::new(),
+            excluded: false,
+            archived: false,
+            refunded_amount: 0,
+            refunded_at: String::new(),
+            refund_links: Vec::new(),
+            refund_of: String::new(),
+            category_locked: false,
+            project_id: String::new(),
+            created_at: "2026-11-01T00:00:00".into(),
+        };
+        let mut keys = SeenKeys::from_entries(&[old]);
+        // 旧行只认「同一天同额同商户」，随便几点都算同一笔
+        assert!(!keys.admit("wechat", "", "2026-11-01", "08:12", 1900, "瑞幸咖啡"));
+        // 换一家店就不是它了
+        assert!(keys.admit("wechat", "", "2026-11-01", "08:12", 1900, "别的咖啡"));
     }
 
     #[test]
